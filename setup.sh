@@ -182,17 +182,17 @@ EOF
     if [ "$skip_pkg" -eq 0 ] && [ "$is_termux" -eq 1 ]; then
         if command -v pkg >/dev/null 2>&1; then
             printf '[STEP] Updating Termux packages and installing python + curl + openssl...\n'
-            if ! (TERMUX_PKG_NO_MIRROR_SELECT=1 pkg update -y && TERMUX_PKG_NO_MIRROR_SELECT=1 pkg install -y python curl openssl); then
+            if ! (TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg update -y </dev/null && TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl </dev/null); then
                 if command -v apt-get >/dev/null 2>&1; then
                     printf '[WARN] pkg failed; falling back to apt-get...\n'
-                    apt-get update -y || true
-                    apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl || true
+                    apt-get update -y </dev/null || true
+                    apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl </dev/null || true
                 fi
             fi
         elif command -v apt-get >/dev/null 2>&1; then
             printf '[STEP] Installing python, curl, and openssl via apt-get...\n'
-            apt-get update -y || true
-            apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl || true
+            apt-get update -y </dev/null || true
+            apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl </dev/null || true
         fi
     fi
 
@@ -437,7 +437,7 @@ PYEOF
         printf '[INFO] Root (su) detected.\n'
         if [ "$skip_pkg" -eq 0 ] && [ "$is_termux" -eq 1 ] && ! command -v tsu >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then
             printf '[STEP] Installing tsu for Root wrapper support...\n'
-            TERMUX_PKG_NO_MIRROR_SELECT=1 pkg install -y tsu || printf '[INFO] Optional: run "pkg install -y tsu" later.\n'
+            TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" tsu </dev/null || printf '[INFO] Optional: run "pkg install -y tsu" later.\n'
         fi
         printf '       Root one-liner: su -c "export PATH=\\$PATH:%s/bin && export TERM=xterm-256color && cd /sdcard/Download && python shouko.py"\n' "$termux_prefix"
     else
