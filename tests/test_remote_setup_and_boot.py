@@ -72,6 +72,15 @@ class RemoteSetupAndBootTests(unittest.TestCase):
         self.assertIn("install_termux_shortcut_and_alias", text)
         self.assertIn("setup_shizuku_pair_in_termux", text)
         self.assertIn("shouko.py", text)
+        self.assertIn("pkg install -y python curl openssl", text)
+        apt_python_lines = [
+            line
+            for line in text.splitlines()
+            if "apt-get install -y" in line and "python" in line
+        ]
+        self.assertGreaterEqual(len(apt_python_lines), 2)
+        for line in apt_python_lines:
+            self.assertIn("python curl openssl", line)
         # Sourcing `. <(curl ...)` must never execute set -eu at top level.
         for line in text.splitlines():
             stripped = line.strip()
