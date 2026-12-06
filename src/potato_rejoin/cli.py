@@ -1,0 +1,3311 @@
+"""Command-line interface and ANSI TUI status renderer for Potato Rejoin."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+import tempfile
+import threading
+from typing import Any, Mapping, Optional, Sequence, TextIO
+import unicodedata
+import webbrowser
+
+from . import __version__, termux_menu
+from .backends import (
+    BackendUnavailableError,
+    EnvironmentReport,
+    PrivilegeBackend,
+    create_backend,
+    detect_environment,
+)
+from .config import (
+    config_from_dict,
+    config_to_dict,
+    default_example_config,
+    load_config,
+    save_config,
+    validate_config,
+)
+from .cookie_vault import (
+    NoValidBackupCookieError,
+    RootRequiredError,
+    batch_import_and_verify_cookies,
+    extract_cookie,
+    fix_login_cookie,
+    inject_cookie,
+    load_cookies_from_file,
+    logout_cookie,
+    mask_cookie,
+    parse_account_entry_line,
+    rotate_backup_cookie,
+    sync_cookies_from_device_clones,
+    validate_roblosecurity,
+)
+from .engine import WatchdogEngine, resolve_cookie_ref
+from .heartbeat import HeartbeatStore
+from .launcher import (
+    build_am_start_args,
+    build_am_start_shell,
+    build_ios_shortcut_links,
+    build_roblox_uri,
+    parse_private_server_input,
+    parse_share_link_input,
+    validate_package_name,
+)
+from .models import AccountProfile, BackendMode, CheckMethod, JoinMode, PotatoConfig, to_serializable
+from .optimizer import apply_optimizer, get_android_id, restore_optimizer, set_android_id
+from .roblox_api import AuthClient, AuthInvalidError, GamesClient, RobloxApiError, ShareLinkResolver
+from .screen_detector import analyze_roblox_screen
+from .server import PotatoDashboardServer
+from .setup_wizard import (
+    EXECUTOR_PRESETS,
+    auto_setup_config,
+    default_bridge_source_path,
+    deploy_lua_bridge,
+    discover_executor_paths,
+    read_bridge_template_text,
+    render_customized_bridge_luau,
+)
+
+LOGGER = logging.getLogger("potato_rejoin.cli")
+
+
+def _classify_roblox_package(pkg: str) -> str:
+    if pkg == "com.roblox.client":
+        return "Global"
+    if pkg == "com.roblox.client.vnggames":
+        return "VNG"
+    if "delt" in pkg.lower():
+        return "Delta Clone"
+    return "Clone/Mod"
+
+
+def _fmt_duration(sec: Optional[float]) -> str:
+    if sec is None:
+        return "-"
+    total = max(0, int(sec))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def _truncate_cell(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    if width <= 3:
+        return text[:width]
+    return text[: width - 3] + "..."
+
+
+def _state_color_code(state: str, halted: bool, paused: bool) -> str:
+    if halted or state in ("halted", "error"):
+        return "\x1b[31m"  # red
+    if paused or state == "paused":
+        return "\x1b[90m"  # bright black / dim
+    if state in ("rejoining", "launching", "cooldown"):
+        return "\x1b[33m"  # yellow
+    if state in ("running", "healthy"):
+        return "\x1b[32m"  # green
+    return "\x1b[36m"      # cyan
+
+
+def _get_tui_columns(default: int = 120) -> int:
+    raw = os.environ.get("POTATO_TUI_WIDTH")
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(str(raw).strip())
+            if parsed > 0:
+                return max(24, min(parsed, 400))
+        except ValueError:
+            pass
+    try:
+        cols = shutil.get_terminal_size((default, 24)).columns
+        if cols > 0:
+            return max(24, cols)
+    except Exception:
+        pass
+    return default
+
+
+def _parse_system_ram_percent(snapshot: Mapping[str, Any]) -> Optional[float]:
+    raw = snapshot.get("system_ram_percent")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or val < 0.0:  # reject NaN or negative
+        return None
+    return val
+
+
+def _render_compact_shouko_tui(
+    snapshot: Mapping[str, Any],
+    *,
+    cols: int,
+    ram_pct: Optional[float],
+    dashboard_url: Optional[str],
+    now_str: str,
+) -> str:
+    """Render compact portrait-safe Shouko Status Box fitting within ``cols`` columns."""
+    reset = "\x1b[0m"
+    bold = "\x1b[1m"
+    cyan = "\x1b[36m"
+    dim = "\x1b[2m"
+
+    tool_name = str(snapshot.get("tool_name") or "Potato Rejoin")
+    uptime = _fmt_duration(snapshot.get("uptime_sec"))
+    tick_count = snapshot.get("tick_count", 0)
+    summary = snapshot.get("summary") or {}
+    accounts = snapshot.get("accounts") or []
+    events = snapshot.get("events") or []
+
+    box_width = max(24, min(cols, 84))
+
+    hdr_plain = _truncate_cell(f"=== {tool_name} v{__version__} === [{now_str}]", box_width)
+    out: list[str] = [
+        "\x1b[2J\x1b[H",
+        f"{bold}{cyan}{hdr_plain}{reset}",
+    ]
+
+    meta_parts: list[str] = []
+    if ram_pct is not None:
+        meta_parts.append(f"RAM: {ram_pct:.2f}%")
+    meta_parts.append(
+        f"ok={summary.get('healthy', 0)}/{summary.get('total_accounts', len(accounts))}"
+    )
+    meta_parts.append(f"t={tick_count}")
+    meta_parts.append(f"up={uptime}")
+    while len(meta_parts) > 1 and len(" | ".join(meta_parts)) > box_width:
+        meta_parts.pop()
+    meta_plain = _truncate_cell(" | ".join(meta_parts), box_width)
+    out.append(f"{dim}{meta_plain}{reset}")
+
+    if dashboard_url:
+        dash_plain = _truncate_cell(f"Web: {dashboard_url}", box_width)
+        out.append(f"{cyan}{dash_plain}{reset}")
+
+    out.append(_truncate_cell("+--- Status ---+", box_width))
+
+    for acc in accounts:
+        state = str(acc.get("state") or "unknown")
+        color = _state_color_code(state, bool(acc.get("halted")), bool(acc.get("paused")))
+        state_max = min(10, max(5, box_width // 4))
+        state_label = _truncate_cell(state.upper(), state_max)
+        pkg_raw = str(acc.get("package_name") or acc.get("account_id") or "-")
+        detail_raw = ""
+        if acc.get("last_error_code") is not None:
+            detail_raw = f"E{acc['last_error_code']} "
+        detail_raw += str(
+            acc.get("halt_reason") or acc.get("last_error_message") or acc.get("last_action") or "-"
+        )
+
+        prefix_len = 2 + len(state_label) + 1  # "| STATE "
+        sep_len = 4  # " -> "
+        avail = max(4, box_width - prefix_len - sep_len)
+        if avail >= 6:
+            pkg_budget = min(len(pkg_raw), max(8, (avail * 55) // 100))
+            pkg_budget = min(pkg_budget, avail - 3)
+            pkg_budget = max(3, pkg_budget)
+        else:
+            pkg_budget = max(2, avail // 2)
+        pkg_cell = _truncate_cell(pkg_raw, pkg_budget)
+        det_budget = max(1, box_width - prefix_len - len(pkg_cell) - sep_len)
+        det_cell = _truncate_cell(detail_raw, det_budget)
+        out.append(f"| {color}{state_label}{reset} {pkg_cell} -> {det_cell}")
+
+    if events:
+        for ev in events[:2]:
+            who = ev.get("account_id") or ev.get("package_name") or "-"
+            msg = str(ev.get("message") or ev.get("kind") or "")
+            ev_plain = _truncate_cell(f"| ! {who}: {msg}", box_width)
+            out.append(f"{dim}{ev_plain}{reset}")
+
+    out.append("+" + "-" * max(1, box_width - 2) + "+")
+    hint_plain = _truncate_cell("Ctrl+C: stop cleanly & restore.", box_width)
+    out.append(f"{dim}{hint_plain}{reset}")
+    return "\n".join(out)
+
+
+def render_tui_snapshot(
+    snapshot: Mapping[str, Any],
+    *,
+    dashboard_url: Optional[str] = None,
+    use_ansi: bool = True,
+) -> str:
+    """Format a live status snapshot as an ANSI TUI view or plain structured text."""
+    tool_name = str(snapshot.get("tool_name") or "Potato Rejoin")
+    backend_mode = str(snapshot.get("backend_mode") or "unknown")
+    uptime = _fmt_duration(snapshot.get("uptime_sec"))
+    tick_count = snapshot.get("tick_count", 0)
+    summary = snapshot.get("summary") or {}
+    accounts = snapshot.get("accounts") or []
+    events = snapshot.get("events") or []
+    ram_pct = _parse_system_ram_percent(snapshot)
+
+    now_str = datetime.now().strftime("%H:%M:%S")
+
+    if not use_ansi:
+        ram_plain = f" | Host RAM: {ram_pct:.2f}%" if ram_pct is not None else ""
+        lines: list[str] = [
+            (
+                f"[{now_str}] {tool_name} | backend={backend_mode} | tick={tick_count} | "
+                f"uptime={uptime}{ram_plain} | accounts={summary.get('total_accounts', len(accounts))} "
+                f"(healthy={summary.get('healthy', 0)}, rejoining={summary.get('rejoining', 0)}, "
+                f"paused={summary.get('paused', 0)}, halted={summary.get('halted', 0)})"
+                + (f" | dashboard={dashboard_url}" if dashboard_url else "")
+            )
+        ]
+        for acc in accounts:
+            age = _fmt_duration(acc.get("heartbeat_age_sec"))
+            cpu = f"{acc['cpu_percent']:.1f}%" if acc.get("cpu_percent") is not None else "-"
+            pss = f"{round(acc['memory_pss_kb'] / 1024)}MB" if acc.get("memory_pss_kb") else "-"
+            fps = f"{acc['fps']:.1f}" if acc.get("fps") is not None else "-"
+            err = ""
+            if acc.get("last_error_code") is not None or acc.get("last_error_message"):
+                err = f" err=[{acc.get('last_error_code')}] {acc.get('last_error_message') or ''}"
+            lines.append(
+                f"  - {acc.get('account_id')} ({acc.get('package_name')}): "
+                f"state={acc.get('state')} pid={acc.get('pid') or '-'} "
+                f"cpu={cpu} ram={pss} fps={fps} hb_age={age} "
+                f"rejoins={acc.get('rejoins_last_hour', 0)}/h({acc.get('total_rejoins', 0)}){err}"
+            )
+        return "\n".join(lines)
+
+    cols = _get_tui_columns()
+    if cols < 85:
+        return _render_compact_shouko_tui(
+            snapshot,
+            cols=cols,
+            ram_pct=ram_pct,
+            dashboard_url=dashboard_url,
+            now_str=now_str,
+        )
+
+    reset = "\x1b[0m"
+    bold = "\x1b[1m"
+    cyan = "\x1b[36m"
+    dim = "\x1b[2m"
+
+    ram_ansi = f"  {dim}Host RAM: {ram_pct:.2f}%{reset}" if ram_pct is not None else ""
+    out: list[str] = [
+        "\x1b[2J\x1b[H",
+        f"{bold}{cyan}=== {tool_name} v{__version__} ==={reset}  "
+        f"{dim}[{now_str}] backend={backend_mode} tick={tick_count} uptime={uptime}{reset}"
+        f"{ram_ansi}",
+    ]
+    if dashboard_url:
+        out.append(f"Dashboard: {cyan}{dashboard_url}{reset}")
+    out.append(
+        f"Summary: total={summary.get('total_accounts', len(accounts))} | "
+        f"healthy={summary.get('healthy', 0)} | "
+        f"rejoining={summary.get('rejoining', 0)} | "
+        f"paused={summary.get('paused', 0)} | "
+        f"halted={summary.get('halted', 0)}"
+    )
+    out.append("-" * 102)
+    out.append(
+        f"{'ID':<14} {'PACKAGE':<26} {'STATE':<11} {'PID':<7} {'CPU':<7} "
+        f"{'RAM':<7} {'FPS':<6} {'HB AGE':<8} {'RJ 1H/TOT':<9} {'LAST ACTION/ERR'}"
+    )
+    out.append("-" * 102)
+
+    for acc in accounts:
+        state = str(acc.get("state") or "unknown")
+        color = _state_color_code(state, bool(acc.get("halted")), bool(acc.get("paused")))
+        pid_str = str(acc.get("pid") if acc.get("pid") is not None else "-")
+        cpu_str = f"{acc['cpu_percent']:.1f}%" if acc.get("cpu_percent") is not None else "-"
+        ram_str = f"{round(acc['memory_pss_kb'] / 1024)}M" if acc.get("memory_pss_kb") else "-"
+        fps_str = f"{acc['fps']:.0f}" if acc.get("fps") is not None else "-"
+        hb_str = _fmt_duration(acc.get("heartbeat_age_sec"))
+        rj_str = f"{acc.get('rejoins_last_hour', 0)}/{acc.get('total_rejoins', 0)}"
+        detail = ""
+        if acc.get("last_error_code") is not None:
+            detail = f"E{acc['last_error_code']} "
+        detail += str(acc.get("halt_reason") or acc.get("last_error_message") or acc.get("last_action") or "-")
+
+        out.append(
+            f"{_truncate_cell(str(acc.get('account_id', '-')), 14):<14} "
+            f"{_truncate_cell(str(acc.get('package_name', '-')), 26):<26} "
+            f"{color}{_truncate_cell(state, 11):<11}{reset} "
+            f"{pid_str:<7} {cpu_str:<7} {ram_str:<7} {fps_str:<6} {hb_str:<8} {rj_str:<9} "
+            f"{_truncate_cell(detail, 28)}"
+        )
+
+    if events:
+        out.append("-" * 102)
+        out.append(f"{bold}Recent Events:{reset}")
+        for ev in events[:5]:
+            code_part = f" [code={ev['error_code']}]" if ev.get("error_code") is not None else ""
+            out.append(
+                f"  • {ev.get('account_id') or ev.get('package_name') or '-'} "
+                f"({ev.get('kind')}){code_part}: {_truncate_cell(str(ev.get('message') or ''), 70)}"
+            )
+
+    out.append(f"\n{dim}Press Ctrl+C to stop cleanly and restore display/wakelock.{reset}")
+    return "\n".join(out)
+
+
+def _enable_windows_ansi(stream: TextIO) -> bool:
+    if not getattr(stream, "isatty", lambda: False)():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _format_doctor_report(
+    report: EnvironmentReport,
+    packages: Sequence[str],
+    pkg_error: Optional[str] = None,
+) -> str:
+    lines = [
+        f"Potato Rejoin Doctor (v{__version__})",
+        "=" * 46,
+        f"OS / Arch        : {report.platform_system} ({report.machine})",
+        f"Android detected : {'Yes' if report.is_android else 'No'}",
+        f"Termux detected  : {'Yes' if report.is_termux else 'No'}"
+        + (f" (PREFIX={report.termux_prefix})" if report.termux_prefix else ""),
+    ]
+    if report.termux_apk_release:
+        lines.append(f"Termux release   : {report.termux_apk_release}")
+    if report.termux_playstore_warning:
+        lines.append(f"WARNING          : {report.termux_playstore_warning}")
+    magisk_warn = termux_menu.detect_magisk_permission_warning(report, probed=True)
+    if magisk_warn:
+        lines.append(f"WARNING (Magisk) : {magisk_warn}")
+
+    lines.extend(
+        [
+            "",
+            "Privilege Backends:",
+            f"  Root (su)        : {'AVAILABLE' if report.root_available else 'unavailable'} "
+            f"(binary: {report.binaries.get('su') or 'not found'})",
+            f"  Shizuku (rish)   : {'AVAILABLE' if report.shizuku_available else 'unavailable'} "
+            f"(binary: {report.rish_path or 'not found'})",
+            f"  ADB (adb)        : {'AVAILABLE' if report.adb_available else 'unavailable'} "
+            f"(binary: {report.binaries.get('adb') or 'not found'}"
+            + (f", serial={report.adb_serial}" if report.adb_serial else "")
+            + ")",
+            f"  Termux AM        : {'found' if report.has_termux_am else 'not found'} "
+            f"({report.binaries.get('termux-am') or '-'})",
+            f"  Termux WakeLock  : {'found' if report.has_termux_wake_lock else 'not found'} "
+            f"({report.binaries.get('termux-wake-lock') or '-'})",
+            f"  Recommended mode : {report.recommended_mode}",
+            "",
+            "Detected Roblox Packages:",
+        ]
+    )
+
+    if packages:
+        for pkg in packages:
+            lines.append(f"  - {pkg} [{_classify_roblox_package(pkg)}]")
+    elif pkg_error:
+        lines.append(f"  (not scanned: {pkg_error})")
+    else:
+        lines.append("  (none found matching prefix 'com.roblox')")
+
+    if report.notes:
+        lines.append("")
+        lines.append("Notes:")
+        for note in report.notes:
+            lines.append(f"  * {note}")
+    return "\n".join(lines)
+
+
+def _cmd_init_config(args: argparse.Namespace) -> int:
+    output = Path(args.output)
+    if output.exists() and output.stat().st_size > 0 and not args.force:
+        print(
+            f"Refusing to overwrite non-empty config file {output}; pass --force to replace.",
+            file=sys.stderr,
+        )
+        return 1
+    cfg = default_example_config()
+    saved = save_config(cfg, output)
+    print(f"Wrote default configuration to {saved}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = detect_environment(
+        adb_serial=args.adb_serial,
+        rish_path=args.rish_path,
+        probe=True,
+    )
+    packages: list[str] = []
+    pkg_error: Optional[str] = None
+    if report.recommended_mode != BackendMode.MOCK.value:
+        try:
+            backend = create_backend(
+                report.recommended_mode,
+                adb_serial=args.adb_serial,
+                rish_path=args.rish_path,
+            )
+            packages = backend.list_packages(prefix="com.roblox")
+        except Exception as exc:
+            pkg_error = str(exc)
+    else:
+        pkg_error = "no live Android backend active"
+
+    print(_format_doctor_report(report, packages, pkg_error))
+    return 0
+
+
+def _cmd_scan_packages(args: argparse.Namespace) -> int:
+    mode: str | BackendMode = (
+        BackendMode.MOCK if getattr(args, "mock", False) else args.backend
+    )
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=args.adb_serial,
+            rish_path=args.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    packages = backend.list_packages(prefix=args.prefix)
+    print(f"Backend: {backend.name} | Prefix: {args.prefix!r} | Found: {len(packages)}")
+    for pkg in packages:
+        print(f"  {pkg} [{_classify_roblox_package(pkg)}]")
+    return 0
+
+
+def _resolve_test_rejoin_uri(acc: AccountProfile, *, dry_run: bool) -> str:
+    cookie = resolve_cookie_ref(acc.cookie_env_or_ref)
+    if not dry_run:
+        if acc.join_mode == JoinMode.AUTO_HOP and acc.place_id > 0:
+            try:
+                client = GamesClient()
+                servers = client.get_public_servers(acc.place_id, cookie=cookie)
+                best = client.pick_best_server(servers, exclude_job_id=acc.job_id)
+                if best is not None:
+                    return build_roblox_uri(acc, override_job_id=best.id)
+            except RobloxApiError as exc:
+                LOGGER.warning("Server hop lookup failed during test-rejoin: %s", exc)
+        if acc.join_mode == JoinMode.SHARE_LINK and acc.share_code and cookie:
+            try:
+                resolved = ShareLinkResolver().resolve_share_link(acc.share_code, cookie)
+                target_place = resolved.place_id or (acc.place_id if acc.place_id > 0 else None)
+                if resolved.private_server_access_code and target_place:
+                    return build_roblox_uri(
+                        {
+                            "join_mode": JoinMode.PRIVATE_SERVER_LINK.value,
+                            "place_id": target_place,
+                            "private_server_code": resolved.private_server_access_code,
+                            "launch_data": resolved.launch_data or acc.launch_data,
+                        }
+                    )
+                if resolved.game_instance_id and target_place:
+                    return build_roblox_uri(
+                        {
+                            "join_mode": JoinMode.JOB_ID.value,
+                            "place_id": target_place,
+                            "job_id": resolved.game_instance_id,
+                            "launch_data": resolved.launch_data or acc.launch_data,
+                        }
+                    )
+            except RobloxApiError as exc:
+                LOGGER.warning("ShareLinkResolver fallback during test-rejoin: %s", exc)
+    return build_roblox_uri(acc)
+
+
+def _cmd_test_rejoin(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load config: {exc}", file=sys.stderr)
+        return 1
+
+    target: Optional[AccountProfile] = None
+    for acc in cfg.accounts:
+        if acc.id == args.account:
+            target = acc
+            break
+    if target is None:
+        available = ", ".join(a.id for a in cfg.accounts) or "(none)"
+        print(
+            f"Account {args.account!r} not found in {args.config}. Available: {available}",
+            file=sys.stderr,
+        )
+        return 1
+
+    win_mode = getattr(args, "windowing_mode", None)
+    uri = _resolve_test_rejoin_uri(target, dry_run=args.dry_run)
+    try:
+        am_args = build_am_start_args(target.package_name, uri=uri, windowing_mode=win_mode)
+        shell_cmd = build_am_start_shell(target.package_name, uri=uri, windowing_mode=win_mode)
+    except ValueError as exc:
+        print(f"Invalid launch option: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Account     : {target.id} ({target.name})")
+    print(f"Package     : {target.package_name}")
+    print(f"Join Mode   : {target.join_mode.value}")
+    if win_mode is not None:
+        print(f"Windowing   : {win_mode}")
+    print(f"URI         : {uri}")
+    print(f"Shell Cmd   : {shell_cmd}")
+
+    if args.dry_run:
+        print("Dry-run mode: no device commands executed.")
+        return 0
+
+    mode: str | BackendMode = BackendMode.MOCK if args.mock else (args.backend or cfg.backend_mode)
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=args.adb_serial or cfg.adb_serial,
+            rish_path=args.rish_path or cfg.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    if backend.can_force_stop:
+        stop_res = backend.force_stop(target.package_name)
+        print(f"force-stop  : rc={stop_res.returncode}")
+
+    launch_res = backend.start_intent(am_args)
+    print(f"start_intent: rc={launch_res.returncode}")
+    if launch_res.stdout.strip():
+        print(launch_res.stdout.strip())
+    if launch_res.stderr.strip():
+        print(launch_res.stderr.strip(), file=sys.stderr)
+    return 0 if launch_res.ok else 1
+
+
+def _cmd_inject_cookie(args: argparse.Namespace) -> int:
+    try:
+        pkg = validate_package_name(args.package)
+    except ValueError as exc:
+        print(f"Invalid package name: {exc}", file=sys.stderr)
+        return 1
+
+    resolved = resolve_cookie_ref(args.cookie)
+    cookie_val = resolved if resolved is not None else args.cookie.strip()
+    if not validate_roblosecurity(cookie_val):
+        print(
+            "Invalid .ROBLOSECURITY cookie format (expected '_|WARNING:-DO-NOT-SHARE-THIS....').",
+            file=sys.stderr,
+        )
+        return 1
+
+    db_path: Optional[str] = args.db_path
+    is_local_db = db_path is not None and not str(db_path).startswith(("/data/data/", "/data/user/"))
+
+    backend: Optional[PrivilegeBackend] = None
+    if args.backend is not None or not is_local_db:
+        try:
+            backend = create_backend(
+                args.backend or BackendMode.AUTO,
+                adb_serial=args.adb_serial,
+                rish_path=args.rish_path,
+            )
+        except (BackendUnavailableError, ValueError) as exc:
+            print(f"Backend error: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        result = inject_cookie(pkg, cookie_val, backend=backend, db_path=db_path)
+    except (RootRequiredError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"Cookie injection failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "package": pkg,
+                "target_path": result.target_path,
+                "backup_path": result.backup_path,
+                "action": result.action,
+                "removed_wal": result.removed_wal,
+                "removed_shm": result.removed_shm,
+                "readback_verified": result.readback_verified,
+                "masked_cookie": result.masked_cookie,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_optimize(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load config: {exc}", file=sys.stderr)
+        return 1
+
+    mode: str | BackendMode = BackendMode.MOCK if args.mock else (args.backend or cfg.backend_mode)
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=args.adb_serial or cfg.adb_serial,
+            rish_path=args.rish_path or cfg.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    pkgs = [acc.package_name for acc in cfg.accounts if acc.enabled] or [
+        acc.package_name for acc in cfg.accounts
+    ]
+    report = apply_optimizer(backend, cfg.optimizer, package_names=pkgs)
+    print(f"Applied optimizer via {backend.name}:")
+    for step in report.steps:
+        mark = "OK" if step.ok else "FAIL"
+        print(f"  [{mark}] {step.step}: {step.detail} (rc={step.returncode})")
+    for excl in report.excluded_fflags:
+        print(f"  [EXCLUDED FFLAG] {excl['flag']}: {excl['reason']}")
+    return 0 if report.all_ok else 1
+
+
+def _cmd_restore_display(args: argparse.Namespace) -> int:
+    cfg: Optional[PotatoConfig] = None
+    if args.config:
+        try:
+            cfg = load_config(args.config)
+        except (OSError, ValueError) as exc:
+            print(f"Failed to load config: {exc}", file=sys.stderr)
+            return 1
+
+    if args.mock:
+        mode: str | BackendMode = BackendMode.MOCK
+    elif args.backend:
+        mode = args.backend
+    elif cfg is not None:
+        mode = cfg.backend_mode
+    else:
+        mode = BackendMode.AUTO
+
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=args.adb_serial or (cfg.adb_serial if cfg else None),
+            rish_path=args.rish_path or (cfg.rish_path if cfg else None),
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    report = restore_optimizer(backend, cfg.optimizer if cfg else None)
+    print(f"Restored display/wakelock via {backend.name}:")
+    for step in report.steps:
+        mark = "OK" if step.ok else "FAIL"
+        print(f"  [{mark}] {step.step}: {step.detail} (rc={step.returncode})")
+    return 0 if report.all_ok else 1
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load config: {exc}", file=sys.stderr)
+        return 1
+
+    if args.mock:
+        cfg.backend_mode = BackendMode.MOCK
+    elif args.backend:
+        cfg.backend_mode = BackendMode(args.backend)
+    if getattr(args, "check_method", None):
+        cfg.check_method = CheckMethod(args.check_method)
+    if args.adb_serial:
+        cfg.adb_serial = args.adb_serial
+    if args.rish_path:
+        cfg.rish_path = args.rish_path
+
+    try:
+        backend = create_backend(
+            cfg.backend_mode,
+            adb_serial=cfg.adb_serial,
+            rish_path=cfg.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    store = HeartbeatStore(cfg.accounts)
+    server: Optional[PotatoDashboardServer] = None
+    dashboard_url: Optional[str] = None
+    if not args.no_dashboard:
+        try:
+            server = PotatoDashboardServer(
+                cfg.server,
+                heartbeat_store=store,
+                accounts=cfg.accounts,
+                tool_name=cfg.tool_name,
+                backend_mode=backend.name,
+            )
+            dashboard_url = server.base_url
+        except OSError as exc:
+            print(f"Failed to bind dashboard server on {cfg.server.host}:{cfg.server.port}: {exc}", file=sys.stderr)
+            return 1
+
+    use_ansi = (not args.no_tui) and _enable_windows_ansi(sys.stdout)
+
+    def _on_tick(snapshot: Mapping[str, Any]) -> None:
+        print(render_tui_snapshot(snapshot, dashboard_url=dashboard_url, use_ansi=use_ansi), flush=True)
+
+    engine = WatchdogEngine(
+        cfg,
+        config_path=Path(args.config),
+        backend=backend,
+        heartbeat_store=store,
+        dashboard_server=server,
+        on_tick=_on_tick,
+    )
+
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            engine.stop()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_signal)
+                except (OSError, ValueError):
+                    pass
+
+    try:
+        if server is not None and getattr(args, "open_browser", False) and dashboard_url:
+            server.start(background=True)
+            try:
+                webbrowser.open(dashboard_url)
+            except Exception as exc:
+                LOGGER.debug("Failed opening dashboard URL %s in browser: %s", dashboard_url, exc)
+        engine.run_forever(max_ticks=1 if args.once else None)
+    finally:
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+    return 0
+
+
+def _prompt_with_default(prompt: str, default: str) -> str:
+    try:
+        entered = input(f"{prompt} [{default}]: ").lstrip("\ufeff").strip()
+    except EOFError:
+        return default
+    return entered if entered else default
+
+
+def _write_secret_file_0600(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    finally:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _parse_prefixes_arg(raw: Optional[str]) -> list[str]:
+    if not raw:
+        return ["com.roblox"]
+    prefixes = [part.strip() for part in str(raw).split(",") if part.strip()]
+    return prefixes or ["com.roblox"]
+
+
+def _resolve_prefix_join_target(
+    cfg: PotatoConfig,
+    *,
+    default_place_id: int,
+    join_mode: str,
+    url: Optional[str],
+) -> tuple[JoinMode, int, Optional[str], Optional[str]]:
+    if cfg.accounts:
+        ref = cfg.accounts[0]
+        return ref.join_mode, ref.place_id, ref.private_server_code, ref.share_code
+    req_mode = JoinMode(str(join_mode).strip().lower())
+    if url is not None and url.strip():
+        raw_url = url.strip()
+        lower_url = raw_url.lower()
+        looks_vip = (
+            "privateserverlinkcode=" in lower_url
+            or "linkcode=" in lower_url
+            or "/games/" in lower_url
+            or req_mode == JoinMode.PRIVATE_SERVER_LINK
+        )
+        looks_share = (
+            "/share" in lower_url
+            or "share_links" in lower_url
+            or req_mode == JoinMode.SHARE_LINK
+        ) and not looks_vip
+        if looks_share:
+            share_code, _ = parse_share_link_input(raw_url)
+            return JoinMode.SHARE_LINK, (default_place_id if default_place_id > 0 else 0), None, share_code
+        parsed_place, ps_code = parse_private_server_input(raw_url)
+        resolved_pid = parsed_place if (parsed_place and parsed_place > 0) else default_place_id
+        return JoinMode.PRIVATE_SERVER_LINK, resolved_pid, ps_code, None
+    return req_mode, default_place_id, None, None
+
+
+def _apply_prefixes_to_auto_setup(
+    cfg: PotatoConfig,
+    summary: dict[str, Any],
+    *,
+    backend: PrivilegeBackend,
+    prefixes: list[str],
+    default_place_id: int,
+    join_mode: str,
+    url: Optional[str],
+    extract_cookies: bool,
+    cookie_out_dir: Optional[Path],
+) -> None:
+    cfg.package_prefixes = list(prefixes)
+    if prefixes == ["com.roblox"]:
+        return
+
+    raw_pkgs = backend.list_packages(prefix=prefixes)
+    packages = sorted(
+        list(dict.fromkeys(raw_pkgs)),
+        key=lambda p: (0 if p == "com.roblox.client" else (1 if p == "com.roblox.client.vnggames" else 2), p),
+    )
+    resolved_mode, resolved_place_id, ps_code, share_code = _resolve_prefix_join_target(
+        cfg,
+        default_place_id=default_place_id,
+        join_mode=join_mode,
+        url=url,
+    )
+    pkg_set = set(packages)
+    kept_by_pkg = {acc.package_name: acc for acc in cfg.accounts if acc.package_name in pkg_set}
+    used_ids = {acc.id for acc in kept_by_pkg.values()}
+
+    discovered = discover_executor_paths(backend=backend, packages=packages)
+    scoped_ws_by_pkg: dict[str, str] = {}
+    shared_ws: list[str] = []
+    for entry in discovered:
+        ws = entry.get("workspace")
+        if not ws:
+            continue
+        if entry.get("scoped_storage") and entry.get("package_name"):
+            scoped_ws_by_pkg.setdefault(str(entry["package_name"]), str(ws))
+        elif str(ws) not in shared_ws:
+            shared_ws.append(str(ws))
+
+    new_accounts: list[AccountProfile] = []
+    can_extract = bool(getattr(backend, "can_access_appdata", False))
+    for idx, pkg in enumerate(packages):
+        existing = kept_by_pkg.get(pkg)
+        if existing is not None:
+            new_accounts.append(existing)
+            continue
+        label = _classify_roblox_package(pkg)
+        tag = "global" if label == "Global" else ("vng" if label == "VNG" else "clone")
+        acc_id = f"acc-{tag}-{idx + 1}"
+        while acc_id in used_ids:
+            acc_id = f"{acc_id}-x"
+        used_ids.add(acc_id)
+        workspace = scoped_ws_by_pkg.get(pkg) or (shared_ws[idx] if idx < len(shared_ws) else None)
+        cookie_ref = f"env:ROBLOX_COOKIE_{idx + 1}"
+        if extract_cookies and can_extract:
+            try:
+                extracted = extract_cookie(pkg, backend=backend)
+                ck_row: dict[str, Any] = {
+                    "account_id": acc_id,
+                    "package_name": pkg,
+                    "ok": True,
+                    "source_path": extracted.source_path,
+                    "masked_cookie": extracted.masked_cookie,
+                    "is_valid_format": extracted.is_valid_format,
+                }
+                if cookie_out_dir is not None and extracted.cookie:
+                    cookie_file = cookie_out_dir / f"{acc_id}.cookie"
+                    _write_secret_file_0600(cookie_file, extracted.cookie + "\n")
+                    cookie_ref = f"file:{cookie_file}"
+                    ck_row["cookie_file"] = str(cookie_file)
+                ck_row["cookie_ref"] = cookie_ref
+                summary.setdefault("cookies", []).append(ck_row)
+            except Exception as exc:
+                summary.setdefault("cookies", []).append(
+                    {"account_id": acc_id, "package_name": pkg, "ok": False, "error": str(exc)}
+                )
+        new_accounts.append(
+            AccountProfile(
+                id=acc_id,
+                name=f"Account {idx + 1} ({label})",
+                package_name=pkg,
+                enabled=True,
+                place_id=resolved_place_id,
+                join_mode=resolved_mode,
+                private_server_code=ps_code,
+                share_code=share_code,
+                executor_workspace=workspace,
+                cookie_env_or_ref=cookie_ref,
+            )
+        )
+
+    cfg.accounts = new_accounts
+    summary["packages_found"] = packages
+    summary["accounts_configured"] = len(cfg.accounts)
+    summary["executors_discovered"] = discovered
+    if packages:
+        summary["warnings"] = [
+            w for w in (summary.get("warnings") or [])
+            if "No installed com.roblox*" not in w
+        ]
+    validate_config(cfg)
+
+
+def _cmd_auto_setup(args: argparse.Namespace) -> int:
+    output = Path(args.output)
+    if output.exists() and output.stat().st_size > 0 and not args.force:
+        print(
+            f"Refusing to overwrite non-empty config file {output}; pass --force to replace.",
+            file=sys.stderr,
+        )
+        return 1
+
+    place_id: int = args.place_id
+    join_mode: str = args.join_mode
+    url: Optional[str] = args.url
+    extract_cookies: bool = bool(args.extract_cookies)
+    prefixes = _parse_prefixes_arg(getattr(args, "prefix", "com.roblox"))
+
+    if not args.non_interactive and sys.stdin is not None and sys.stdin.isatty():
+        print("=== Potato Rejoin Interactive Setup ===")
+        raw_pid = _prompt_with_default("Default Roblox PlaceId", str(place_id))
+        try:
+            place_id = int(raw_pid)
+        except ValueError:
+            print(f"Invalid PlaceId: {raw_pid!r}", file=sys.stderr)
+            return 1
+        join_mode = _prompt_with_default(
+            "Join mode (public/private_server_link/share_link/auto_hop)",
+            join_mode,
+        ).lower()
+        if join_mode in (JoinMode.PRIVATE_SERVER_LINK.value, JoinMode.SHARE_LINK.value) or url:
+            entered_url = _prompt_with_default(
+                "Private server or share link URL",
+                url or "",
+            )
+            url = entered_url or None
+        if not extract_cookies:
+            ans = _prompt_with_default("Extract Root WebView cookies if available? (y/N)", "n")
+            extract_cookies = ans.lower() in ("y", "yes")
+
+    mode: str | BackendMode = BackendMode.MOCK if args.mock else args.backend
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=args.adb_serial,
+            rish_path=args.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    cookie_out_dir = (output.resolve().parent / ".cookies") if extract_cookies else None
+    try:
+        cfg, summary = auto_setup_config(
+            backend,
+            default_place_id=place_id,
+            join_mode=join_mode,
+            share_or_vip_url=url,
+            extract_root_cookies=extract_cookies,
+            cookie_output_dir=cookie_out_dir,
+        )
+        _apply_prefixes_to_auto_setup(
+            cfg,
+            summary,
+            backend=backend,
+            prefixes=prefixes,
+            default_place_id=place_id,
+            join_mode=join_mode,
+            url=url,
+            extract_cookies=extract_cookies,
+            cookie_out_dir=cookie_out_dir,
+        )
+        saved = save_config(cfg, output)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"Auto-setup failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Wrote auto-configured settings to {saved}")
+    print(f"  Backend          : {summary['backend']}")
+    print(f"  Join Mode        : {summary['join_mode']} (place_id={summary['place_id']})")
+    print(f"  Packages Found   : {', '.join(summary['packages_found']) or '(none)'}")
+    print(f"  Accounts Created : {summary['accounts_configured']}")
+    if summary.get("executors_discovered"):
+        print("  Executors Found  :")
+        for item in summary["executors_discovered"]:
+            print(
+                f"    - {item.get('executor')}: workspace={item.get('workspace') or '-'} "
+                f"autoexec={item.get('autoexec') or '-'}"
+            )
+    if summary.get("cookies"):
+        print("  Cookie Extraction:")
+        for ck in summary["cookies"]:
+            if ck.get("ok"):
+                print(
+                    f"    - {ck.get('account_id')} ({ck.get('package_name')}): "
+                    f"OK {ck.get('masked_cookie')} -> {ck.get('cookie_ref')}"
+                )
+            else:
+                print(
+                    f"    - {ck.get('account_id')} ({ck.get('package_name')}): "
+                    f"FAIL {ck.get('error')}"
+                )
+    if summary.get("warnings"):
+        print("  Warnings:")
+        for warn in summary["warnings"]:
+            print(f"    * {warn}")
+    return 0
+
+
+def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
+    cfg: Optional[PotatoConfig] = None
+    if args.config:
+        try:
+            cfg = load_config(args.config)
+        except (OSError, ValueError) as exc:
+            print(f"Failed to load config: {exc}", file=sys.stderr)
+            return 1
+
+    if args.endpoint:
+        endpoint = args.endpoint
+    elif cfg is not None:
+        host = "127.0.0.1" if cfg.server.host in ("0.0.0.0", "::", "") else cfg.server.host
+        endpoint = f"http://{host}:{cfg.server.port}"
+    else:
+        endpoint = "http://127.0.0.1:8787"
+    auth_token = (cfg.server.auth_token or "") if cfg is not None else ""
+
+    backend: Optional[PrivilegeBackend] = None
+    explicit_targets = list(args.target_dir or [])
+    if args.mock:
+        try:
+            backend = create_backend(BackendMode.MOCK)
+        except (BackendUnavailableError, ValueError) as exc:
+            print(f"Backend error: {exc}", file=sys.stderr)
+            return 1
+    elif args.backend:
+        try:
+            backend = create_backend(
+                args.backend,
+                adb_serial=args.adb_serial or (cfg.adb_serial if cfg else None),
+                rish_path=args.rish_path or (cfg.rish_path if cfg else None),
+            )
+        except (BackendUnavailableError, ValueError) as exc:
+            print(f"Backend error: {exc}", file=sys.stderr)
+            return 1
+    elif not explicit_targets:
+        if cfg is not None and cfg.backend_mode != BackendMode.AUTO:
+            try:
+                backend = create_backend(
+                    cfg.backend_mode,
+                    adb_serial=args.adb_serial or cfg.adb_serial,
+                    rish_path=args.rish_path or cfg.rish_path,
+                )
+            except (BackendUnavailableError, ValueError) as exc:
+                print(f"Backend error: {exc}", file=sys.stderr)
+                return 1
+        else:
+            report = detect_environment(
+                adb_serial=args.adb_serial,
+                rish_path=args.rish_path,
+                probe=True,
+            )
+            if report.recommended_mode != BackendMode.MOCK.value:
+                try:
+                    backend = create_backend(
+                        report.recommended_mode,
+                        adb_serial=args.adb_serial,
+                        rish_path=args.rish_path,
+                    )
+                except (BackendUnavailableError, ValueError):
+                    backend = None
+
+    source_luau = default_bridge_source_path()
+    template_arg: Optional[Path] = source_luau if source_luau.is_file() else None
+    try:
+        _, source_label = read_bridge_template_text(template_arg)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f"Bridge template not found: {exc}", file=sys.stderr)
+        return 1
+
+    target_dirs = explicit_targets
+    if not target_dirs:
+        discovered = discover_executor_paths(backend=backend)
+        target_dirs = [str(d["autoexec"]) for d in discovered if d.get("autoexec")]
+
+    black_screen = bool(getattr(args, "black_screen", False))
+    script_url = str(getattr(args, "script_url", "") or "").strip()
+
+    if not target_dirs:
+        if args.dry_run:
+            try:
+                rendered = render_customized_bridge_luau(
+                    template_arg,
+                    http_endpoint=endpoint,
+                    auth_token=auth_token,
+                    fps_cap=args.fps_cap,
+                    black_screen=black_screen,
+                    custom_script_url=script_url,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"Failed rendering bridge script: {exc}", file=sys.stderr)
+                return 1
+            print("Dry-run: no Autoexecute directories detected on target.")
+            print(f"  Source Template : {source_label}")
+            print(f"  HTTP Endpoint   : {endpoint}")
+            print(f"  FPS Cap         : {args.fps_cap}")
+            print(f"  Black Screen    : {black_screen}")
+            print(f"  Custom Script   : {script_url or '-'}")
+            print(f"  Both Extensions : {bool(args.both_ext)}")
+            print(f"  Rendered Bytes  : {len(rendered.encode('utf-8'))}")
+            print("  Preset Candidate Autoexecute Folders:")
+            for exec_name, meta in EXECUTOR_PRESETS.items():
+                print(f"    - {exec_name}: {meta['autoexec']}")
+            return 0
+
+        print(
+            "No executor Autoexecute directories found; pass --target-dir <dir> or run your executor once first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        results = deploy_lua_bridge(
+            template_arg,
+            target_dirs,
+            backend=backend,
+            also_write_lua_ext=bool(args.both_ext),
+            dry_run=bool(args.dry_run),
+            http_endpoint=endpoint,
+            auth_token=auth_token,
+            fps_cap=args.fps_cap,
+            black_screen=black_screen,
+            custom_script_url=script_url,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Bridge deployment failed: {exc}", file=sys.stderr)
+        return 1
+
+    mode_label = backend.name if backend is not None else "local"
+    prefix = "Dry-run bridge deployment" if args.dry_run else "Deployed Luau bridge"
+    print(
+        f"{prefix} (mode={mode_label}, endpoint={endpoint}, fps_cap={args.fps_cap}, "
+        f"black_screen={black_screen}, script_url={script_url or '-'}):"
+    )
+    for row in results:
+        mark = "OK" if row.get("ok") else "FAIL"
+        detail = f"{row.get('bytes', 0)} bytes"
+        if row.get("error"):
+            detail = f"{detail}, {row['error']}"
+        print(f"  [{mark}] {row.get('path')} ({detail})")
+    return 0 if all(bool(r.get("ok")) for r in results) else 1
+
+
+def _cmd_extract_cookie(args: argparse.Namespace) -> int:
+    try:
+        pkg = validate_package_name(args.package)
+    except ValueError as exc:
+        print(f"Invalid package name: {exc}", file=sys.stderr)
+        return 1
+
+    db_path: Optional[str] = args.db_path
+    is_local_db = db_path is not None and not str(db_path).startswith(("/data/data/", "/data/user/"))
+
+    backend: Optional[PrivilegeBackend] = None
+    if args.backend is not None or not is_local_db:
+        try:
+            backend = create_backend(
+                args.backend or BackendMode.AUTO,
+                adb_serial=args.adb_serial,
+                rish_path=args.rish_path,
+            )
+        except (BackendUnavailableError, ValueError) as exc:
+            print(f"Backend error: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        result = extract_cookie(pkg, backend=backend, db_path=db_path)
+    except (RootRequiredError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"Cookie extraction failed: {exc}", file=sys.stderr)
+        return 1
+
+    out_file_str: Optional[str] = None
+    if args.out_file:
+        out_path = Path(args.out_file)
+        try:
+            _write_secret_file_0600(out_path, result.cookie + "\n")
+            out_file_str = str(out_path)
+        except OSError as exc:
+            print(f"Failed writing extracted cookie file {out_path}: {exc}", file=sys.stderr)
+            return 1
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "package": pkg,
+        "source_path": result.source_path,
+        "host_key": result.host_key,
+        "name": result.name,
+        "is_valid_format": result.is_valid_format,
+        "masked_cookie": result.masked_cookie,
+    }
+    if out_file_str is not None:
+        payload["out_file"] = out_file_str
+    if args.reveal:
+        payload["cookie"] = result.cookie
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_check_cookies(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load config: {exc}", file=sys.stderr)
+        return 1
+
+    if not cfg.accounts:
+        print("No accounts configured.")
+        return 0
+
+    effective_url = args.users_base_url or os.environ.get("POTATO_USERS_BASE_URL")
+    client = AuthClient(base_url=effective_url) if effective_url else AuthClient()
+
+    all_valid = True
+    print(f"Checking cookies for {len(cfg.accounts)} account(s):")
+    for acc in cfg.accounts:
+        enabled_note = "" if acc.enabled else " [disabled]"
+        cookie = resolve_cookie_ref(acc.cookie_env_or_ref)
+        if not cookie:
+            all_valid = False
+            print(
+                f"  [MISSING] {acc.id} ({acc.package_name}){enabled_note}: "
+                f"status=missing user_id=- username=- cookie=none "
+                f"(ref={acc.cookie_env_or_ref!r})"
+            )
+            continue
+
+        masked = mask_cookie(cookie)
+        if not validate_roblosecurity(cookie):
+            all_valid = False
+            print(
+                f"  [INVALID] {acc.id} ({acc.package_name}){enabled_note}: "
+                f"status=invalid_format user_id=- username=- cookie={masked}"
+            )
+            continue
+
+        try:
+            user = client.check_cookie_authenticated(cookie)
+            uid = user.get("id")
+            uname = user.get("name") or "-"
+            dname = user.get("displayName")
+            display_part = f" displayName={dname}" if dname else ""
+            print(
+                f"  [VALID] {acc.id} ({acc.package_name}){enabled_note}: "
+                f"status=valid user_id={uid} username={uname}{display_part} cookie={masked}"
+            )
+        except AuthInvalidError:
+            all_valid = False
+            print(
+                f"  [401] {acc.id} ({acc.package_name}){enabled_note}: "
+                f"status=unauthorized (401) user_id=- username=- cookie={masked}"
+            )
+        except RobloxApiError as exc:
+            all_valid = False
+            print(
+                f"  [ERROR] {acc.id} ({acc.package_name}){enabled_note}: "
+                f"status=api_error ({exc.status_code or 'network'}) user_id=- username=- "
+                f"cookie={masked} detail={exc.message}"
+            )
+
+    return 0 if all_valid else 1
+
+
+def _cmd_screen_check(args: argparse.Namespace) -> int:
+    png_bytes: Optional[bytes] = None
+    source_label: str = ""
+
+    if args.png_file:
+        png_path = Path(args.png_file)
+        try:
+            png_bytes = png_path.read_bytes()
+        except OSError as exc:
+            print(f"Failed to read PNG file {png_path}: {exc}", file=sys.stderr)
+            return 1
+        source_label = str(png_path)
+    else:
+        mode: str | BackendMode = BackendMode.MOCK if args.mock else args.backend
+        try:
+            backend = create_backend(
+                mode,
+                adb_serial=args.adb_serial,
+                rish_path=args.rish_path,
+            )
+        except (BackendUnavailableError, ValueError) as exc:
+            print(f"Backend error: {exc}", file=sys.stderr)
+            return 1
+
+        png_bytes = backend.capture_screencap_png()
+        source_label = f"backend:{backend.name}"
+        if not png_bytes:
+            print(
+                f"Failed to capture screenshot via backend '{backend.name}' (screencap unavailable or empty).",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        result = analyze_roblox_screen(png_bytes)
+    except ValueError as exc:
+        print(f"Invalid PNG image ({source_label}): {exc}", file=sys.stderr)
+        return 1
+
+    payload = to_serializable(result)
+    payload["ok"] = True
+    payload["source"] = source_label
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _ascii_fallback(text: str) -> str:
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    normalized = unicodedata.normalize("NFKD", replaced)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def _menu_print(text: str = "") -> None:
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(enc)
+        print(text)
+    except (UnicodeEncodeError, LookupError):
+        print(_ascii_fallback(text).encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
+def _prompt_menu(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    _menu_print(f"{prompt}{suffix}: ")
+    entered = input().lstrip("\ufeff").strip()
+    return entered if entered else default
+
+
+def _unique_account_id(base_id: str, existing_ids: set[str]) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "_.-") else "_" for ch in base_id).strip("._")
+    if not cleaned:
+        cleaned = "acc-import"
+    if cleaned not in existing_ids:
+        return cleaned
+    suffix = 2
+    while f"{cleaned}-{suffix}" in existing_ids:
+        suffix += 1
+    return f"{cleaned}-{suffix}"
+
+
+def _cmd_import_cookies(args: argparse.Namespace) -> int:
+    cookie_file = Path(args.file)
+    try:
+        cookies = load_cookies_from_file(cookie_file)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f"Failed reading cookie file {cookie_file}: {exc}", file=sys.stderr)
+        return 1
+
+    if not cookies:
+        print(f"No .ROBLOSECURITY cookies found in {cookie_file}.", file=sys.stderr)
+        return 1
+
+    cfg_path = Path(args.config)
+    if cfg_path.is_file():
+        try:
+            cfg = load_config(cfg_path)
+        except (OSError, ValueError) as exc:
+            print(f"Failed to load config {cfg_path}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        cfg = PotatoConfig(accounts=[])
+
+    effective_url = args.users_base_url or os.environ.get("POTATO_USERS_BASE_URL")
+    client = AuthClient(base_url=effective_url) if effective_url else AuthClient()
+
+    out_dir: Optional[Path]
+    if args.dry_run:
+        out_dir = None
+    elif args.out_dir:
+        out_dir = Path(args.out_dir)
+    else:
+        out_dir = cfg_path.resolve().parent / ".cookies"
+
+    try:
+        results = batch_import_and_verify_cookies(
+            cookies,
+            client,
+            out_dir=out_dir,
+            prefix="acc",
+            include_raw=False,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Batch cookie verification failed: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        default_pkg = validate_package_name(getattr(args, "package", None) or "com.roblox.client")
+    except ValueError as exc:
+        print(f"Invalid --package: {exc}", file=sys.stderr)
+        return 1
+
+    default_place_id = int(getattr(args, "place_id", 2753915549) or 2753915549)
+    if default_place_id <= 0:
+        print("--place-id must be > 0", file=sys.stderr)
+        return 1
+
+    existing_ids: set[str] = {acc.id for acc in cfg.accounts}
+    used_account_ids: set[str] = set()
+    enabled_packages: set[str] = {acc.package_name for acc in cfg.accounts if acc.enabled}
+
+    valid_count = 0
+    print(f"Imported & checked {len(results)} cookie(s) from {cookie_file}:")
+    for entry in results:
+        idx = entry["index"]
+        masked = entry.get("masked_cookie") or "<redacted>"
+        if not entry.get("valid"):
+            status = str(entry.get("status") or "error")
+            code = entry.get("status_code")
+            tag = "401" if code == 401 else status.upper()
+            err_detail = entry.get("error") or status
+            print(f"  [{tag}] #{idx}: status={status} cookie={masked} detail={err_detail}")
+            continue
+
+        valid_count += 1
+        uid = entry.get("user_id")
+        uname = entry.get("username")
+        cookie_ref = entry.get("cookie_ref")
+
+        matched_acc: Optional[AccountProfile] = None
+        if uid is not None:
+            for acc in cfg.accounts:
+                if acc.id not in used_account_ids and acc.user_id == uid:
+                    matched_acc = acc
+                    break
+        if matched_acc is None and uname:
+            uname_low = str(uname).strip().lower()
+            for acc in cfg.accounts:
+                if (
+                    acc.id not in used_account_ids
+                    and acc.username
+                    and acc.username.strip().lower() == uname_low
+                ):
+                    matched_acc = acc
+                    break
+        if matched_acc is None:
+            for acc in cfg.accounts:
+                if (
+                    acc.id not in used_account_ids
+                    and acc.user_id is None
+                    and not acc.username
+                ):
+                    matched_acc = acc
+                    break
+
+        if matched_acc is not None:
+            matched_acc.user_id = uid
+            matched_acc.username = uname
+            if cookie_ref:
+                matched_acc.cookie_env_or_ref = cookie_ref
+            used_account_ids.add(matched_acc.id)
+            action_note = f"updated account '{matched_acc.id}'"
+        else:
+            candidate_base = f"acc-{uid}" if uid is not None else f"acc-import-{idx}"
+            new_id = _unique_account_id(candidate_base, existing_ids)
+            existing_ids.add(new_id)
+            used_account_ids.add(new_id)
+            can_enable = default_pkg not in enabled_packages
+            if can_enable:
+                enabled_packages.add(default_pkg)
+            new_acc = AccountProfile(
+                id=new_id,
+                name=str(uname or f"Imported {idx}"),
+                package_name=default_pkg,
+                enabled=can_enable,
+                user_id=uid,
+                username=uname,
+                place_id=default_place_id,
+                join_mode=JoinMode.PUBLIC,
+                cookie_env_or_ref=cookie_ref,
+            )
+            cfg.accounts.append(new_acc)
+            action_note = (
+                f"created account '{new_id}'"
+                if can_enable
+                else f"created account '{new_id}' (disabled: duplicate package {default_pkg})"
+            )
+
+        ref_display = cookie_ref or "(dry-run)"
+        print(
+            f"  [VALID] #{idx}: user_id={uid} username={uname or '-'} "
+            f"cookie={masked} ref={ref_display} -> {action_note}"
+        )
+
+    if args.dry_run:
+        print(
+            f"Dry-run complete: {valid_count}/{len(results)} valid "
+            "(config and .cookie files not written)."
+        )
+    elif valid_count > 0:
+        try:
+            saved = save_config(cfg, cfg_path)
+        except (OSError, ValueError) as exc:
+            print(f"Failed saving updated config {cfg_path}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Saved {valid_count}/{len(results)} verified account(s) to {saved}")
+    else:
+        print("No valid cookies verified; config was not modified.", file=sys.stderr)
+
+    return 0 if valid_count > 0 else 1
+
+
+def _cmd_ios_link(args: argparse.Namespace) -> int:
+    profile: Any
+    label = "Custom Target"
+
+    if args.config:
+        try:
+            cfg = load_config(args.config)
+        except (OSError, ValueError) as exc:
+            print(f"Failed to load config: {exc}", file=sys.stderr)
+            return 1
+        if not cfg.accounts:
+            print(f"No accounts found in {args.config}.", file=sys.stderr)
+            return 1
+
+        target_acc: Optional[AccountProfile] = None
+        if args.account:
+            for acc in cfg.accounts:
+                if acc.id == args.account:
+                    target_acc = acc
+                    break
+            if target_acc is None:
+                available = ", ".join(a.id for a in cfg.accounts)
+                print(
+                    f"Account {args.account!r} not found in {args.config}. Available: {available}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            target_acc = cfg.accounts[0]
+
+        profile_dict = dict(to_serializable(target_acc))
+        if args.join_mode:
+            profile_dict["join_mode"] = args.join_mode
+        if args.place_id is not None:
+            profile_dict["place_id"] = args.place_id
+        if args.job_id is not None:
+            profile_dict["job_id"] = args.job_id
+            if not args.join_mode:
+                profile_dict["join_mode"] = JoinMode.JOB_ID.value
+        if args.private_server is not None:
+            profile_dict["private_server_code"] = args.private_server
+            if not args.join_mode:
+                profile_dict["join_mode"] = JoinMode.PRIVATE_SERVER_LINK.value
+        if args.share_code is not None:
+            profile_dict["share_code"] = args.share_code
+            if not args.join_mode:
+                profile_dict["join_mode"] = JoinMode.SHARE_LINK.value
+        if args.launch_data is not None:
+            profile_dict["launch_data"] = args.launch_data
+        profile = profile_dict
+        label = f"Account {target_acc.id} ({target_acc.name})"
+    else:
+        if args.account:
+            print("--account requires --config <path>.", file=sys.stderr)
+            return 1
+        if args.place_id is None and not args.private_server and not args.share_code:
+            print(
+                "Specify --config [--account] or --place-id (or --private-server / --share-code).",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.join_mode:
+            join_mode = args.join_mode
+        elif args.share_code:
+            join_mode = JoinMode.SHARE_LINK.value
+        elif args.private_server:
+            join_mode = JoinMode.PRIVATE_SERVER_LINK.value
+        elif args.job_id:
+            join_mode = JoinMode.JOB_ID.value
+        else:
+            join_mode = JoinMode.PUBLIC.value
+
+        profile = {
+            "place_id": args.place_id if args.place_id is not None else 0,
+            "join_mode": join_mode,
+            "job_id": args.job_id,
+            "private_server_code": args.private_server,
+            "share_code": args.share_code,
+            "launch_data": args.launch_data,
+        }
+
+    try:
+        links = build_ios_shortcut_links(profile)
+    except ValueError as exc:
+        print(f"Failed generating iOS links: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "target": label, **links}, indent=2))
+        return 0
+
+    print(f"iOS / Apple Shortcuts Links ({label}):")
+    print(f"  direct_uri     : {links['direct_uri']}")
+    print(f"  legacy_uri     : {links['legacy_uri'] or '-'}")
+    print(f"  web_url        : {links['web_url']}")
+    print(f"  universal_link : {links['universal_link']}")
+    return 0
+
+
+def _cmd_add_account(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+    if cfg_path.is_file():
+        try:
+            cfg = load_config(cfg_path)
+        except (OSError, ValueError) as exc:
+            print(f"Failed to load config {cfg_path}: {exc}", file=sys.stderr)
+            return 1
+    elif getattr(args, "create", False):
+        cfg = PotatoConfig(accounts=[])
+    else:
+        print(
+            f"Config file not found: {cfg_path} (pass --create to create a new config).",
+            file=sys.stderr,
+        )
+        return 1
+
+    acc_id = str(args.id).strip()
+    if not acc_id:
+        print("Account --id must not be empty.", file=sys.stderr)
+        return 1
+
+    cfg_dict = config_to_dict(cfg)
+    accounts_list = list(cfg_dict.get("accounts") or [])
+    existing_idx: Optional[int] = None
+    for idx, existing in enumerate(accounts_list):
+        if isinstance(existing, Mapping) and existing.get("id") == acc_id:
+            existing_idx = idx
+            break
+
+    if existing_idx is not None:
+        entry = dict(accounts_list[existing_idx])
+        if args.name is not None:
+            entry["name"] = args.name
+        if args.package is not None:
+            entry["package_name"] = args.package
+        if args.place_id is not None:
+            entry["place_id"] = args.place_id
+        if args.join_mode is not None:
+            entry["join_mode"] = args.join_mode
+        if args.job_id is not None:
+            entry["job_id"] = args.job_id
+        if args.private_server is not None:
+            entry["private_server_code"] = args.private_server
+        if args.share_code is not None:
+            entry["share_code"] = args.share_code
+        if args.launch_data is not None:
+            entry["launch_data"] = args.launch_data
+        if args.executor_workspace is not None:
+            entry["executor_workspace"] = args.executor_workspace
+        if args.cookie_ref is not None:
+            entry["cookie_env_or_ref"] = args.cookie_ref
+        if getattr(args, "backup_cookies_file", None) is not None:
+            entry["backup_cookies_file"] = args.backup_cookies_file
+        if getattr(args, "disabled", False):
+            entry["enabled"] = False
+        accounts_list[existing_idx] = entry
+        verb = "Updated"
+    else:
+        if args.join_mode:
+            inferred_mode = args.join_mode
+        elif args.share_code:
+            inferred_mode = JoinMode.SHARE_LINK.value
+        elif args.private_server:
+            inferred_mode = JoinMode.PRIVATE_SERVER_LINK.value
+        elif args.job_id:
+            inferred_mode = JoinMode.JOB_ID.value
+        else:
+            inferred_mode = JoinMode.PUBLIC.value
+
+        entry = {
+            "id": acc_id,
+            "name": args.name if args.name is not None else acc_id,
+            "package_name": args.package if args.package is not None else "com.roblox.client",
+            "enabled": not bool(getattr(args, "disabled", False)),
+            "join_mode": inferred_mode,
+        }
+        if args.place_id is not None:
+            entry["place_id"] = args.place_id
+        elif inferred_mode == JoinMode.SHARE_LINK.value:
+            entry["place_id"] = 0
+        if args.job_id is not None:
+            entry["job_id"] = args.job_id
+        if args.private_server is not None:
+            entry["private_server_code"] = args.private_server
+        if args.share_code is not None:
+            entry["share_code"] = args.share_code
+        if args.launch_data is not None:
+            entry["launch_data"] = args.launch_data
+        if args.executor_workspace is not None:
+            entry["executor_workspace"] = args.executor_workspace
+        if args.cookie_ref is not None:
+            entry["cookie_env_or_ref"] = args.cookie_ref
+        if getattr(args, "backup_cookies_file", None) is not None:
+            entry["backup_cookies_file"] = args.backup_cookies_file
+        accounts_list.append(entry)
+        verb = "Added"
+
+    cfg_dict["accounts"] = accounts_list
+    try:
+        new_cfg = config_from_dict(cfg_dict)
+        validate_config(new_cfg)
+        saved = save_config(new_cfg, cfg_path)
+    except (ValueError, OSError) as exc:
+        print(f"Account validation/save failed: {exc}", file=sys.stderr)
+        return 1
+
+    saved_acc = next(a for a in new_cfg.accounts if a.id == acc_id)
+    cookie_display = saved_acc.cookie_env_or_ref or "-"
+    if saved_acc.cookie_env_or_ref and validate_roblosecurity(saved_acc.cookie_env_or_ref):
+        cookie_display = mask_cookie(saved_acc.cookie_env_or_ref)
+    print(
+        f"{verb} account '{saved_acc.id}' ({saved_acc.name}) in {saved}: "
+        f"pkg={saved_acc.package_name} mode={saved_acc.join_mode.value} "
+        f"place_id={saved_acc.place_id} enabled={saved_acc.enabled} cookie={cookie_display}"
+    )
+    return 0
+
+
+def _cmd_resolve_link(args: argparse.Namespace) -> int:
+    try:
+        link_id, link_type = parse_share_link_input(args.url)
+    except ValueError as exc:
+        print(f"Invalid share URL/code: {exc}", file=sys.stderr)
+        return 1
+
+    cookie_val: Optional[str] = None
+    if args.cookie:
+        raw_cookie = args.cookie.strip()
+        resolved_ck = resolve_cookie_ref(raw_cookie)
+        if raw_cookie.startswith(("env:", "file:")) and not resolved_ck:
+            print(f"Failed resolving cookie reference: {raw_cookie}", file=sys.stderr)
+            return 1
+        cookie_val = resolved_ck if resolved_ck is not None else raw_cookie
+    else:
+        env_ck = (
+            os.environ.get("ROBLOX_COOKIE")
+            or os.environ.get("ROBLOX_COOKIE_1")
+            or ""
+        ).strip()
+        if env_ck:
+            cookie_val = env_ck
+
+    if not cookie_val:
+        print(
+            "Missing .ROBLOSECURITY cookie: pass --cookie <val|env:VAR|file:PATH> or set ROBLOX_COOKIE.",
+            file=sys.stderr,
+        )
+        return 1
+
+    effective_api_url = args.api_base_url or os.environ.get("POTATO_APIS_BASE_URL")
+    resolver = ShareLinkResolver(base_url=effective_api_url) if effective_api_url else ShareLinkResolver()
+    try:
+        resolved = resolver.resolve_share_link(link_id, cookie_val, link_type=link_type)
+    except (RobloxApiError, ValueError) as exc:
+        print(f"Failed resolving share link {link_id!r}: {exc}", file=sys.stderr)
+        return 1
+
+    target_place = resolved.place_id
+    link_code = resolved.private_server_access_code
+    try:
+        if link_code and target_place:
+            roblox_uri = build_roblox_uri(
+                {
+                    "join_mode": JoinMode.PRIVATE_SERVER_LINK.value,
+                    "place_id": target_place,
+                    "private_server_code": link_code,
+                    "launch_data": resolved.launch_data,
+                }
+            )
+        elif resolved.game_instance_id and target_place:
+            roblox_uri = build_roblox_uri(
+                {
+                    "join_mode": JoinMode.JOB_ID.value,
+                    "place_id": target_place,
+                    "job_id": resolved.game_instance_id,
+                    "launch_data": resolved.launch_data,
+                }
+            )
+        elif target_place:
+            roblox_uri = build_roblox_uri(
+                {
+                    "join_mode": JoinMode.PUBLIC.value,
+                    "place_id": target_place,
+                    "launch_data": resolved.launch_data,
+                }
+            )
+        else:
+            roblox_uri = build_roblox_uri(
+                {
+                    "join_mode": JoinMode.SHARE_LINK.value,
+                    "share_code": resolved.link_id,
+                    "launch_data": resolved.launch_data,
+                }
+            )
+    except ValueError as exc:
+        print(f"Resolved share link, but failed building URI: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "link_id": resolved.link_id,
+                    "link_type": resolved.link_type,
+                    "status": resolved.status,
+                    "place_id": target_place,
+                    "universe_id": resolved.universe_id,
+                    "link_code": link_code,
+                    "game_instance_id": resolved.game_instance_id,
+                    "launch_data": resolved.launch_data,
+                    "roblox_uri": roblox_uri,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print("Resolved Share Link:")
+    print(f"  link_id    : {resolved.link_id}")
+    print(f"  link_type  : {resolved.link_type}")
+    print(f"  status     : {resolved.status or '-'}")
+    print(f"  place_id   : {target_place if target_place is not None else '-'}")
+    print(f"  link_code  : {link_code or '-'}")
+    print(f"  job_id     : {resolved.game_instance_id or '-'}")
+    print(f"  roblox_uri : {roblox_uri}")
+    return 0
+
+
+def _cmd_rotate_cookie(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+    try:
+        cfg = load_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load config {cfg_path}: {exc}", file=sys.stderr)
+        return 1
+
+    target_acc: Optional[AccountProfile] = None
+    for acc in cfg.accounts:
+        if acc.id == args.account:
+            target_acc = acc
+            break
+    if target_acc is None:
+        available = ", ".join(a.id for a in cfg.accounts) or "(none)"
+        print(
+            f"Account {args.account!r} not found in {cfg_path}. Available: {available}",
+            file=sys.stderr,
+        )
+        return 1
+
+    raw_pool = (args.pool_file or target_acc.backup_cookies_file or "").strip()
+    if not raw_pool:
+        print(
+            f"No backup cookie pool configured for {target_acc.id}; pass --pool-file or set backup_cookies_file.",
+            file=sys.stderr,
+        )
+        return 1
+
+    pool_path = Path(raw_pool).expanduser()
+    if not pool_path.is_file() and not pool_path.is_absolute():
+        candidate = cfg_path.resolve().parent / pool_path
+        if candidate.is_file():
+            pool_path = candidate
+
+    effective_url = args.users_base_url or os.environ.get("POTATO_USERS_BASE_URL")
+    client = AuthClient(base_url=effective_url) if effective_url else AuthClient()
+
+    current_cookie = resolve_cookie_ref(target_acc.cookie_env_or_ref)
+    exclude = (current_cookie,) if (current_cookie and current_cookie.strip()) else ()
+
+    safe_id = (
+        "".join(ch if (ch.isalnum() or ch in "_.-") else "_" for ch in target_acc.id).strip("._")
+        or "acc"
+    )
+    out_cookie_file = (
+        Path(args.out_file)
+        if args.out_file
+        else (cfg_path.resolve().parent / ".cookies" / f"{safe_id}.cookie")
+    )
+
+    try:
+        if getattr(args, "dry_run", False):
+            real_used = Path(f"{pool_path}.used")
+            with tempfile.TemporaryDirectory(prefix="potato_rotate_dry_") as tmpdir:
+                preview_used = Path(tmpdir) / "preview.used"
+                if real_used.is_file():
+                    preview_used.write_bytes(real_used.read_bytes())
+                result = rotate_backup_cookie(
+                    pool_path,
+                    auth_client=client,
+                    out_cookie_file=None,
+                    exclude_cookies=exclude,
+                    exhausted_log_path=preview_used,
+                    validate_auth=True,
+                )
+        else:
+            result = rotate_backup_cookie(
+                pool_path,
+                auth_client=client,
+                out_cookie_file=out_cookie_file,
+                exclude_cookies=exclude,
+                validate_auth=True,
+            )
+    except (NoValidBackupCookieError, FileNotFoundError, OSError, ValueError) as exc:
+        msg = str(exc)
+        if current_cookie and current_cookie.strip():
+            msg = msg.replace(current_cookie.strip(), mask_cookie(current_cookie.strip()))
+        print(f"Cookie rotation failed: {msg}", file=sys.stderr)
+        return 1
+
+    injected = False
+    if not getattr(args, "dry_run", False):
+        target_acc.cookie_env_or_ref = str(result["cookie_ref"])
+        if result.get("user_id") is not None:
+            target_acc.user_id = result["user_id"]
+        if result.get("username") is not None:
+            target_acc.username = result["username"]
+        try:
+            validate_config(cfg)
+            save_config(cfg, cfg_path)
+        except (OSError, ValueError) as exc:
+            print(f"Rotated cookie written, but failed saving config {cfg_path}: {exc}", file=sys.stderr)
+            return 1
+
+        if getattr(args, "inject", False):
+            backend_mode = args.backend or cfg.backend_mode
+            try:
+                backend = create_backend(
+                    backend_mode,
+                    adb_serial=args.adb_serial or cfg.adb_serial,
+                    rish_path=args.rish_path or cfg.rish_path,
+                )
+                inject_cookie(target_acc.package_name, str(result["cookie"]), backend=backend)
+                injected = True
+            except (BackendUnavailableError, RootRequiredError, FileNotFoundError, RuntimeError, ValueError) as exc:
+                print(f"Rotated & saved cookie, but Root injection failed: {exc}", file=sys.stderr)
+                return 1
+
+    prefix = "Dry-run rotated" if getattr(args, "dry_run", False) else "Rotated"
+    print(
+        f"{prefix} cookie for '{target_acc.id}' ({target_acc.package_name}): "
+        f"cookie={result['masked_cookie']} user_id={result.get('user_id') or '-'} "
+        f"username={result.get('username') or '-'} "
+        f"ref={result.get('cookie_ref') or '(dry-run)'} "
+        f"remaining={result.get('remaining_candidates', 0)} "
+        f"injected={injected}"
+    )
+    return 0
+
+
+def _menu_cookie_manager(
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    termux_menu.menu_cookie_manager(
+        default_cfg,
+        default_backend,
+        default_serial,
+        default_rish,
+        default_mock,
+        cli_mod=sys.modules[__name__],
+    )
+
+
+def _menu_display_optimizer(
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    termux_menu.menu_display_optimizer(
+        default_cfg,
+        default_backend,
+        default_serial,
+        default_rish,
+        default_mock,
+        cli_mod=sys.modules[__name__],
+    )
+
+
+def _menu_ios_links(default_cfg: str) -> None:
+    _menu_print("")
+    _menu_print("--- Tạo link iOS Shortcuts / Generate iOS Shortcuts Links ---")
+    raw_target = _prompt_menu(
+        "Nhập Place ID, VIP/Share URL, hoặc 'config' / Place ID, URL, or 'config'",
+        "2753915549",
+    )
+    if raw_target.lower() == "config":
+        cfg_file = _prompt_menu("Đường dẫn config.json / Config path", default_cfg)
+        acc_id = ""
+        if sys.stdin is not None and sys.stdin.isatty():
+            acc_id = _prompt_menu("Account ID (bỏ trống lấy đầu tiên) / Account ID (blank=first)", "")
+        _cmd_ios_link(
+            argparse.Namespace(
+                config=cfg_file,
+                account=acc_id or None,
+                place_id=None,
+                join_mode=None,
+                job_id=None,
+                private_server=None,
+                share_code=None,
+                launch_data=None,
+                json=False,
+            )
+        )
+        return
+
+    if "://" in raw_target:
+        lower = raw_target.lower()
+        is_share = "/share" in lower or "share_links" in lower
+        _cmd_ios_link(
+            argparse.Namespace(
+                config=None,
+                account=None,
+                place_id=None,
+                join_mode=JoinMode.SHARE_LINK.value if is_share else JoinMode.PRIVATE_SERVER_LINK.value,
+                job_id=None,
+                private_server=None if is_share else raw_target,
+                share_code=raw_target if is_share else None,
+                launch_data=None,
+                json=False,
+            )
+        )
+        return
+
+    try:
+        place_id = int(raw_target)
+    except ValueError:
+        print(f"Invalid Place ID: {raw_target!r}", file=sys.stderr)
+        return
+
+    job_id: Optional[str] = None
+    private_server: Optional[str] = None
+    share_code: Optional[str] = None
+    join_mode = JoinMode.PUBLIC.value
+
+    if sys.stdin is not None and sys.stdin.isatty():
+        mode_in = _prompt_menu(
+            "Join mode (public/job_id/private_server_link/share_link)",
+            JoinMode.PUBLIC.value,
+        ).lower()
+        join_mode = mode_in
+        if mode_in == JoinMode.JOB_ID.value:
+            job_id = _prompt_menu("Job ID", "")
+        elif mode_in == JoinMode.PRIVATE_SERVER_LINK.value:
+            private_server = _prompt_menu("Private server code or URL", "")
+        elif mode_in == JoinMode.SHARE_LINK.value:
+            share_code = _prompt_menu("Share code or URL", "")
+
+    _cmd_ios_link(
+        argparse.Namespace(
+            config=None,
+            account=None,
+            place_id=place_id,
+            join_mode=join_mode,
+            job_id=job_id or None,
+            private_server=private_server or None,
+            share_code=share_code or None,
+            launch_data=None,
+            json=False,
+        )
+    )
+
+
+def _cmd_sync_cookies(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+    creating_new = not cfg_path.is_file()
+    if not creating_new:
+        try:
+            cfg = load_config(cfg_path)
+        except (OSError, ValueError) as exc:
+            print(f"Failed to load config {cfg_path}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        cfg = PotatoConfig(accounts=[])
+
+    if getattr(args, "mock", False):
+        mode: str | BackendMode = BackendMode.MOCK
+    elif getattr(args, "backend", None):
+        mode = args.backend
+    elif not creating_new and cfg.backend_mode != BackendMode.AUTO:
+        mode = cfg.backend_mode
+    else:
+        mode = BackendMode.AUTO
+
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=getattr(args, "adb_serial", None) or cfg.adb_serial,
+            rish_path=getattr(args, "rish_path", None) or cfg.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    if not getattr(backend, "can_access_appdata", False):
+        try:
+            env = detect_environment(
+                adb_serial=getattr(args, "adb_serial", None),
+                rish_path=getattr(args, "rish_path", None),
+                probe=False,
+            )
+            magisk_warn = termux_menu.detect_magisk_permission_warning(env, probed=False)
+            if magisk_warn:
+                print(f"[!] {magisk_warn}", file=sys.stderr)
+        except Exception:
+            pass
+        print(
+            f"sync-cookies requires Root (/data/data access); backend '{backend.name}' is non-root.",
+            file=sys.stderr,
+        )
+        return 1
+
+    packages = termux_menu._list_roblox_and_clone_packages(backend, prefixes=cfg.package_prefixes)
+    if not packages:
+        print("No Roblox or Clone packages detected on device.", file=sys.stderr)
+        return 1
+
+    verify_api = not bool(getattr(args, "no_verify", False))
+    effective_url = getattr(args, "users_base_url", None) or os.environ.get("POTATO_USERS_BASE_URL")
+    auth_client = (AuthClient(base_url=effective_url) if effective_url else AuthClient()) if verify_api else None
+    out_dir = (
+        Path(args.out_dir)
+        if getattr(args, "out_dir", None)
+        else (cfg_path.resolve().parent / ".cookies")
+    )
+
+    try:
+        results = sync_cookies_from_device_clones(
+            backend,
+            packages,
+            auth_client=auth_client,
+            out_dir=out_dir,
+            verify_api=verify_api,
+            include_raw=False,
+        )
+    except (RootRequiredError, OSError, ValueError) as exc:
+        print(f"Clone cookie sync failed: {exc}", file=sys.stderr)
+        return 1
+
+    default_place_id = int(getattr(args, "place_id", 2753915549) or 2753915549)
+    if default_place_id <= 0:
+        default_place_id = 2753915549
+
+    discovered = discover_executor_paths(backend=backend, packages=packages)
+    existing_ids: set[str] = {acc.id for acc in cfg.accounts}
+    enabled_packages: set[str] = {acc.package_name for acc in cfg.accounts if acc.enabled}
+    ok_count = 0
+
+    print(f"Synced cookies across {len(results)} package(s) via {backend.name}:")
+    for idx, row in enumerate(results):
+        pkg = str(row.get("package_name") or "")
+        if not row.get("ok"):
+            print(
+                f"  [FAIL] {pkg}: status={row.get('status')} error={row.get('error') or '-'}"
+            )
+            continue
+
+        ok_count += 1
+        uid = row.get("user_id")
+        uname = row.get("username")
+        dname = row.get("display_name")
+        cookie_ref = row.get("cookie_ref")
+        masked = row.get("masked_cookie") or "<redacted>"
+        ws = termux_menu._assign_workspace_for_package(pkg, discovered, idx)
+
+        matched: Optional[AccountProfile] = next(
+            (a for a in cfg.accounts if a.package_name == pkg and a.enabled),
+            None,
+        ) or next(
+            (a for a in cfg.accounts if a.package_name == pkg),
+            None,
+        )
+        if matched is not None:
+            if cookie_ref:
+                matched.cookie_env_or_ref = str(cookie_ref)
+            if uid is not None:
+                matched.user_id = uid
+            if uname:
+                matched.username = uname
+            if not matched.executor_workspace and ws:
+                matched.executor_workspace = ws
+            action_note = f"updated account '{matched.id}'"
+        else:
+            tag = (
+                "global"
+                if pkg == "com.roblox.client"
+                else ("vng" if pkg == "com.roblox.client.vnggames" else "clone")
+            )
+            new_id = _unique_account_id(f"acc-{tag}-{idx + 1}", existing_ids)
+            existing_ids.add(new_id)
+            can_enable = pkg not in enabled_packages
+            if can_enable:
+                enabled_packages.add(pkg)
+            new_acc = AccountProfile(
+                id=new_id,
+                name=str(uname or dname or f"Account {idx + 1} ({_classify_roblox_package(pkg)})"),
+                package_name=pkg,
+                enabled=can_enable,
+                user_id=uid,
+                username=uname,
+                place_id=default_place_id,
+                join_mode=JoinMode.PUBLIC,
+                executor_workspace=ws,
+                cookie_env_or_ref=cookie_ref,
+            )
+            cfg.accounts.append(new_acc)
+            action_note = f"created account '{new_id}'"
+
+        print(
+            f"  [OK] {pkg} [{_classify_roblox_package(pkg)}]: status={row.get('status')} "
+            f"user_id={uid if uid is not None else '-'} username={uname or '-'} "
+            f"cookie={masked} -> {action_note}"
+        )
+
+    if ok_count == 0:
+        print("No clone cookies were extracted/synced; config was not modified.", file=sys.stderr)
+        return 1
+
+    if creating_new:
+        try:
+            cfg.backend_mode = BackendMode(backend.name)
+        except ValueError:
+            cfg.backend_mode = BackendMode.AUTO
+        if getattr(args, "adb_serial", None):
+            cfg.adb_serial = args.adb_serial
+        if getattr(args, "rish_path", None):
+            cfg.rish_path = args.rish_path
+
+    try:
+        validate_config(cfg)
+        saved = save_config(cfg, cfg_path)
+    except (OSError, ValueError) as exc:
+        print(f"Failed saving synced config {cfg_path}: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Saved {ok_count}/{len(results)} synced clone account(s) to {saved}")
+    return 0
+
+
+def _cmd_quick(args: argparse.Namespace) -> int:
+    return int(termux_menu.run_quick_setup_wizard(args, cli_mod=sys.modules[__name__]))
+
+
+def _cmd_menu(args: argparse.Namespace) -> int:
+    return int(termux_menu.run_termux_menu(args, cli_mod=sys.modules[__name__]))
+
+
+def _cmd_shouko(args: argparse.Namespace) -> int:
+    return int(termux_menu.run_shouko_menu(args, cli_mod=sys.modules[__name__]))
+
+
+def _cmd_open_all_tabs(args: argparse.Namespace) -> int:
+    if args.stagger is not None and args.stagger < 0:
+        print(f"--stagger must be >= 0 (got {args.stagger!r})", file=sys.stderr)
+        return 1
+
+    cfg_path = Path(args.config)
+    try:
+        cfg = load_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load config: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "mock", False):
+        cfg.backend_mode = BackendMode.MOCK
+    elif getattr(args, "backend", None):
+        cfg.backend_mode = BackendMode(args.backend)
+    if getattr(args, "adb_serial", None):
+        cfg.adb_serial = args.adb_serial
+    if getattr(args, "rish_path", None):
+        cfg.rish_path = args.rish_path
+
+    try:
+        backend = create_backend(
+            cfg.backend_mode,
+            adb_serial=cfg.adb_serial,
+            rish_path=cfg.rish_path,
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    store = HeartbeatStore(cfg.accounts)
+    engine = WatchdogEngine(
+        cfg,
+        config_path=cfg_path,
+        backend=backend,
+        heartbeat_store=store,
+    )
+    results = engine.open_all_tabs(
+        stagger_sec=getattr(args, "stagger", None),
+        freeform=getattr(args, "freeform", None),
+    )
+    if not results:
+        print("No enabled accounts found in config.", file=sys.stderr)
+        return 1
+
+    ok_count = sum(1 for row in results if row.get("ok"))
+    for row in results:
+        tag = "OK" if row.get("ok") else "FAIL"
+        win_info = (
+            f" windowing_mode={row['windowing_mode']}"
+            if row.get("windowing_mode") is not None
+            else ""
+        )
+        fb_info = " (freeform_fallback)" if row.get("freeform_fallback") else ""
+        err_info = f" err={row['error']}" if row.get("error") else ""
+        print(
+            f"[{tag}] {row.get('account_id')} ({row.get('package_name')})"
+            f"{win_info}{fb_info} rc={row.get('returncode')}{err_info}"
+        )
+    print(f"Opened {ok_count}/{len(results)} enabled Roblox tab(s).")
+    return 0 if ok_count == len(results) else 1
+
+
+def _resolve_cookie_cli_backend(
+    args: argparse.Namespace,
+    *,
+    db_path: Optional[str],
+) -> Optional[PrivilegeBackend]:
+    is_local_db = db_path is not None and not str(db_path).startswith(("/data/data/", "/data/user/"))
+    if getattr(args, "mock", False):
+        return create_backend(BackendMode.MOCK)
+    if getattr(args, "backend", None) is not None or not is_local_db:
+        return create_backend(
+            getattr(args, "backend", None) or BackendMode.AUTO,
+            adb_serial=getattr(args, "adb_serial", None),
+            rish_path=getattr(args, "rish_path", None),
+        )
+    return None
+
+
+def _cmd_logout_cookie(args: argparse.Namespace) -> int:
+    try:
+        pkg = validate_package_name(args.package)
+    except ValueError as exc:
+        print(f"Invalid package name: {exc}", file=sys.stderr)
+        return 1
+
+    db_path: Optional[str] = getattr(args, "db_path", None)
+    try:
+        backend = _resolve_cookie_cli_backend(args, db_path=db_path)
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        result = logout_cookie(pkg, backend=backend, db_path=db_path)
+    except (RootRequiredError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"Cookie logout failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "package": pkg,
+                "target_path": result.target_path,
+                "backup_path": result.backup_path,
+                "removed_rows": result.removed_rows,
+                "remaining_rows": result.remaining_rows,
+                "removed_wal": result.removed_wal,
+                "removed_shm": result.removed_shm,
+                "removed_journal": result.removed_journal,
+                "readback_verified": result.readback_verified,
+                "owner": result.owner,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_fix_cookie(args: argparse.Namespace) -> int:
+    try:
+        pkg = validate_package_name(args.package)
+    except ValueError as exc:
+        print(f"Invalid package name: {exc}", file=sys.stderr)
+        return 1
+
+    cookie_val: Optional[str] = None
+    raw_input = getattr(args, "cookie", None)
+    if raw_input is not None and str(raw_input).strip():
+        raw_str = str(raw_input).strip()
+        resolved = resolve_cookie_ref(raw_str)
+        candidate = resolved if resolved is not None else raw_str
+        try:
+            parsed_cookie, _ = parse_account_entry_line(candidate)
+        except ValueError:
+            print(
+                "Invalid .ROBLOSECURITY / TK:MK:CK cookie format (expected '_|WARNING:-DO-NOT-SHARE-THIS....').",
+                file=sys.stderr,
+            )
+            return 1
+        if not validate_roblosecurity(parsed_cookie):
+            print(
+                "Invalid .ROBLOSECURITY cookie format (expected '_|WARNING:-DO-NOT-SHARE-THIS....').",
+                file=sys.stderr,
+            )
+            return 1
+        cookie_val = candidate
+
+    db_path: Optional[str] = getattr(args, "db_path", None)
+    try:
+        backend = _resolve_cookie_cli_backend(args, db_path=db_path)
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    auth_client: Optional[AuthClient] = None
+    effective_url = getattr(args, "users_base_url", None) or os.environ.get("POTATO_USERS_BASE_URL")
+    if getattr(args, "verify", False) or getattr(args, "users_base_url", None):
+        auth_client = AuthClient(base_url=effective_url) if effective_url else AuthClient()
+
+    try:
+        result = fix_login_cookie(
+            pkg,
+            cookie=cookie_val,
+            backend=backend,
+            db_path=db_path,
+            auth_client=auth_client,
+        )
+    except (RootRequiredError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"Fix login cookie failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_set_android_id(args: argparse.Namespace) -> int:
+    mode: str | BackendMode = (
+        BackendMode.MOCK if getattr(args, "mock", False) else args.backend
+    )
+    try:
+        backend = create_backend(
+            mode,
+            adb_serial=getattr(args, "adb_serial", None),
+            rish_path=getattr(args, "rish_path", None),
+        )
+    except (BackendUnavailableError, ValueError) as exc:
+        print(f"Backend error: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "show", False):
+        cur = get_android_id(backend)
+        print(
+            json.dumps(
+                {
+                    "ok": cur is not None,
+                    "backend": backend.name,
+                    "android_id": cur,
+                },
+                indent=2,
+            )
+        )
+        return 0 if cur is not None else 1
+
+    try:
+        res = set_android_id(
+            backend,
+            new_id=getattr(args, "android_id", None),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"set-android-id failed: {exc}", file=sys.stderr)
+        return 1
+
+    payload = dict(res)
+    payload.setdefault("backend", backend.name)
+    print(json.dumps(payload, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_install_boot(args: argparse.Namespace) -> int:
+    use_root: Optional[bool] = None
+    if getattr(args, "root", False):
+        use_root = True
+    elif getattr(args, "non_root", False):
+        use_root = False
+    try:
+        res = termux_menu.install_termux_boot_script(
+            config_path=getattr(args, "config", "config.json"),
+            boot_dir=getattr(args, "boot_dir", None),
+            script_name=getattr(args, "name", "potato_rejoin.sh"),
+            use_root=use_root,
+            use_wakelock=not bool(getattr(args, "no_wakelock", False)),
+            startup_delay_sec=int(getattr(args, "delay_sec", 8)),
+            backend_mode=getattr(args, "backend", None),
+            no_dashboard=bool(getattr(args, "no_dashboard", False)),
+            command_hint=getattr(args, "command_hint", None),
+        )
+    except (OSError, ValueError) as exc:
+        print(f"install-boot failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level `potato-rejoin` CLI parser."""
+    parser = argparse.ArgumentParser(
+        prog="potato-rejoin",
+        description="Potato Rejoin — Roblox Mobile watchdog, auto-rejoin, and web dashboard",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging",
+    )
+    parser.add_argument(
+        "--mock",
+        dest="top_mock",
+        action="store_true",
+        help="Use MockBackend simulation mode (applies to menu/run)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    # run
+    p_run = sub.add_parser("run", help="Run the 5-phase watchdog loop and web dashboard")
+    p_run.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_run.add_argument(
+        "--check-method",
+        choices=[m.value for m in CheckMethod],
+        default=None,
+        help="Override configured liveness check method (hybrid, presence_process, heartbeat_process, screen_process)",
+    )
+    p_run.add_argument("--mock", action="store_true", help="Force MockBackend simulation mode")
+    p_run.add_argument("--once", action="store_true", help="Execute a single watchdog tick and exit")
+    p_run.add_argument("--no-tui", action="store_true", help="Disable ANSI TUI and emit plain logs")
+    p_run.add_argument("--no-dashboard", action="store_true", help="Disable HTTP Web Dashboard server")
+    p_run.add_argument(
+        "--open-browser",
+        action="store_true",
+        help="Open the Web Dashboard URL in the default browser on start",
+    )
+    p_run.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Override configured backend mode",
+    )
+    p_run.add_argument("--adb-serial", default=None, help="ADB device serial override")
+    p_run.add_argument("--rish-path", default=None, help="Shizuku rish binary path override")
+    p_run.set_defaults(func=_cmd_run)
+
+    # init-config
+    p_init = sub.add_parser("init-config", help="Write an example configuration JSON file")
+    p_init.add_argument("--output", required=True, help="Destination JSON file path")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing non-empty file")
+    p_init.set_defaults(func=_cmd_init_config)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Inspect OS, Termux, Root/Shizuku/ADB, and Roblox packages")
+    p_doc.add_argument("--adb-serial", default=None, help="Optional ADB serial to probe")
+    p_doc.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    # scan-packages
+    p_scan = sub.add_parser("scan-packages", help="Scan installed Roblox Global/VNG/Clone packages")
+    p_scan.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=BackendMode.AUTO.value,
+        help="Backend mode used to run `pm list packages`",
+    )
+    p_scan.add_argument("--mock", action="store_true", help="Scan MockBackend simulation packages")
+    p_scan.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_scan.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_scan.add_argument(
+        "--prefix",
+        default="com.roblox",
+        help="Package prefix or comma-separated prefixes to scan (default: com.roblox)",
+    )
+    p_scan.set_defaults(func=_cmd_scan_packages)
+
+    # test-rejoin
+    p_test = sub.add_parser("test-rejoin", help="Test deep link URI and launch intent for one account")
+    p_test.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_test.add_argument("--account", required=True, help="Account id to test")
+    p_test.add_argument(
+        "--windowing-mode",
+        type=int,
+        default=None,
+        help="Optional Android ActivityOptions windowing mode (e.g. 5 for Freeform)",
+    )
+    p_test.add_argument("--dry-run", action="store_true", help="Print URI/command without executing")
+    p_test.add_argument("--mock", action="store_true", help="Execute against MockBackend")
+    p_test.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Override configured backend mode",
+    )
+    p_test.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_test.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_test.set_defaults(func=_cmd_test_rejoin)
+
+    # inject-cookie
+    p_inj = sub.add_parser("inject-cookie", help="Inject .ROBLOSECURITY into WebView Cookies SQLite (Root-only for /data/data)")
+    p_inj.add_argument("--package", required=True, help="Target Roblox package name")
+    p_inj.add_argument("--cookie", required=True, help="Cookie value or env:VAR / file:PATH reference")
+    p_inj.add_argument("--db-path", default=None, help="Optional direct SQLite Cookies DB path")
+    p_inj.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override (non-root backends are rejected for /data/data)",
+    )
+    p_inj.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_inj.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_inj.set_defaults(func=_cmd_inject_cookie)
+
+    # optimize
+    p_opt = sub.add_parser("optimize", help="Apply configured display/animation/wakelock/FFlag optimizations")
+    p_opt.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_opt.add_argument("--mock", action="store_true", help="Run against MockBackend")
+    p_opt.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Override configured backend mode",
+    )
+    p_opt.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_opt.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_opt.set_defaults(func=_cmd_optimize)
+
+    # restore-display
+    p_rest = sub.add_parser("restore-display", help="Reset wm size/density and release termux-wake-lock")
+    p_rest.add_argument("--config", default=None, help="Optional path to JSON configuration file")
+    p_rest.add_argument("--mock", action="store_true", help="Run against MockBackend")
+    p_rest.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Override backend mode",
+    )
+    p_rest.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_rest.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_rest.set_defaults(func=_cmd_restore_display)
+
+    # auto-setup
+    p_setup = sub.add_parser(
+        "auto-setup",
+        help="Scan Roblox packages and executor folders to generate config.json",
+    )
+    p_setup.add_argument(
+        "--output",
+        default="config.json",
+        help="Destination JSON file path (default: config.json)",
+    )
+    p_setup.add_argument(
+        "--place-id",
+        type=int,
+        default=2753915549,
+        help="Default Roblox PlaceId (default: 2753915549)",
+    )
+    p_setup.add_argument(
+        "--join-mode",
+        choices=[m.value for m in JoinMode],
+        default=JoinMode.PUBLIC.value,
+        help="Join mode (default: public)",
+    )
+    p_setup.add_argument(
+        "--url",
+        default=None,
+        help="Optional Roblox Private Server URL or Share Link URL",
+    )
+    p_setup.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=BackendMode.AUTO.value,
+        help="Backend mode for scanning packages/executors (default: auto)",
+    )
+    p_setup.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_setup.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_setup.add_argument("--mock", action="store_true", help="Run setup wizard against MockBackend")
+    p_setup.add_argument(
+        "--extract-cookies",
+        action="store_true",
+        help="Extract WebView .ROBLOSECURITY cookies when running with Root backend",
+    )
+    p_setup.add_argument(
+        "--prefix",
+        default="com.roblox",
+        help="Package prefix or comma-separated prefixes to scan (default: com.roblox)",
+    )
+    p_setup.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Skip interactive prompts and use CLI defaults/flags",
+    )
+    p_setup.add_argument("--force", action="store_true", help="Overwrite existing non-empty file")
+    p_setup.set_defaults(func=_cmd_auto_setup)
+
+    # deploy-bridge
+    p_dep = sub.add_parser(
+        "deploy-bridge",
+        help="Customize and deploy lua/potato_bridge.luau into executor Autoexecute folders",
+    )
+    p_dep.add_argument("--config", default=None, help="Optional config.json path for endpoint/token/backend")
+    p_dep.add_argument(
+        "--target-dir",
+        action="append",
+        default=None,
+        help="Target Autoexecute directory (repeatable; auto-discovers if omitted)",
+    )
+    p_dep.add_argument(
+        "--endpoint",
+        default=None,
+        help="HTTP dashboard endpoint written into CONFIG.HTTP_ENDPOINT (default: http://127.0.0.1:8787)",
+    )
+    p_dep.add_argument(
+        "--fps-cap",
+        type=int,
+        default=0,
+        help="FPS cap written into CONFIG.FPS_CAP (0 = unchanged)",
+    )
+    p_dep.add_argument(
+        "--black-screen",
+        action="store_true",
+        help="Set CONFIG.BLACK_SCREEN = true to disable 3D rendering and cut GPU/heat",
+    )
+    p_dep.add_argument(
+        "--script-url",
+        default="",
+        help="Optional HTTPS loadstring URL written into CONFIG.CUSTOM_SCRIPT_URL",
+    )
+    p_dep.add_argument(
+        "--both-ext",
+        action="store_true",
+        help="Write both potato_bridge.luau and potato_bridge.lua",
+    )
+    p_dep.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview target paths and rendered bytes without writing files",
+    )
+    p_dep.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Backend mode used for device discovery/file writing",
+    )
+    p_dep.add_argument("--mock", action="store_true", help="Run against MockBackend")
+    p_dep.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_dep.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_dep.set_defaults(func=_cmd_deploy_bridge)
+
+    # extract-cookie
+    p_ext = sub.add_parser(
+        "extract-cookie",
+        help="Extract .ROBLOSECURITY from WebView Cookies SQLite (Root-only for /data/data)",
+    )
+    p_ext.add_argument("--package", required=True, help="Target Roblox package name")
+    p_ext.add_argument("--db-path", default=None, help="Optional local or remote SQLite Cookies DB path")
+    p_ext.add_argument(
+        "--out-file",
+        default=None,
+        help="Optional destination file to write cookie with chmod 0600",
+    )
+    p_ext.add_argument(
+        "--reveal",
+        action="store_true",
+        help="Include full raw cookie in stdout JSON (masked by default)",
+    )
+    p_ext.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override (non-root backends are rejected for /data/data)",
+    )
+    p_ext.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_ext.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_ext.set_defaults(func=_cmd_extract_cookie)
+
+    # check-cookies
+    p_chk = sub.add_parser(
+        "check-cookies",
+        help="Validate configured .ROBLOSECURITY cookies and live Roblox auth status",
+    )
+    p_chk.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_chk.add_argument(
+        "--users-base-url",
+        default=None,
+        help="Optional override for users.roblox.com API base URL",
+    )
+    p_chk.set_defaults(func=_cmd_check_cookies)
+
+    # screen-check
+    p_scr = sub.add_parser(
+        "screen-check",
+        help="Analyze a PNG file or device screenshot for Roblox disconnect modals or freezes",
+    )
+    p_scr.add_argument(
+        "--png-file",
+        default=None,
+        help="Optional PNG screenshot file path to analyze instead of live screencap",
+    )
+    p_scr.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=BackendMode.AUTO.value,
+        help="Backend mode for live device screencap (default: auto)",
+    )
+    p_scr.add_argument("--mock", action="store_true", help="Capture mock screen from MockBackend")
+    p_scr.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_scr.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_scr.set_defaults(func=_cmd_screen_check)
+
+    # import-cookies
+    p_imp = sub.add_parser(
+        "import-cookies",
+        help="Batch import & verify .ROBLOSECURITY cookies (raw, .ROBLOSECURITY=, TK:MK:CK, TK|MK|CK, TK:CK) and update config.json",
+    )
+    p_imp.add_argument(
+        "--file",
+        required=True,
+        help="Path to text file with one cookie or TK:MK:CK / TK|MK|CK / TK:CK entry per line",
+    )
+    p_imp.add_argument("--config", required=True, help="Path to config.json to update")
+    p_imp.add_argument(
+        "--out-dir",
+        default=None,
+        help="Directory for 0600 per-account .cookie files (default: <config_dir>/.cookies)",
+    )
+    p_imp.add_argument(
+        "--users-base-url",
+        default=None,
+        help="Optional override for users.roblox.com API base URL",
+    )
+    p_imp.add_argument(
+        "--place-id",
+        type=int,
+        default=2753915549,
+        help="Default Place ID for newly created accounts (default: 2753915549)",
+    )
+    p_imp.add_argument(
+        "--package",
+        default="com.roblox.client",
+        help="Default Android package for newly created accounts (default: com.roblox.client)",
+    )
+    p_imp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify cookies without writing .cookie files or updating config.json",
+    )
+    p_imp.set_defaults(func=_cmd_import_cookies)
+
+    # ios-link
+    p_ios = sub.add_parser(
+        "ios-link",
+        help="Generate direct, legacy, web, and AppsFlyer universal links for Apple Shortcuts / iOS",
+    )
+    p_ios.add_argument("--config", default=None, help="Optional config.json path")
+    p_ios.add_argument("--account", default=None, help="Optional account id inside --config")
+    p_ios.add_argument("--place-id", type=int, default=None, help="Roblox Place ID")
+    p_ios.add_argument(
+        "--join-mode",
+        choices=[m.value for m in JoinMode],
+        default=None,
+        help="Optional join mode override",
+    )
+    p_ios.add_argument("--job-id", default=None, help="Specific server JobId (gameInstanceId)")
+    p_ios.add_argument("--private-server", default=None, help="Private server code or VIP URL")
+    p_ios.add_argument("--share-code", default=None, help="Share link code or /share URL")
+    p_ios.add_argument("--launch-data", default=None, help="Optional launchData (<=200 UTF-8 bytes)")
+    p_ios.add_argument("--json", action="store_true", help="Output links as JSON")
+    p_ios.set_defaults(func=_cmd_ios_link)
+
+    # add-account
+    p_add = sub.add_parser(
+        "add-account",
+        help="Add or update a Roblox account entry in config.json",
+    )
+    p_add.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_add.add_argument("--create", action="store_true", help="Create config file if it does not exist")
+    p_add.add_argument("--id", required=True, help="Unique account identifier")
+    p_add.add_argument("--name", default=None, help="Display name for the account")
+    p_add.add_argument("--package", default=None, help="Target Android package (default: com.roblox.client)")
+    p_add.add_argument("--place-id", type=int, default=None, help="Target Roblox Place ID")
+    p_add.add_argument(
+        "--join-mode",
+        choices=[m.value for m in JoinMode],
+        default=None,
+        help="Target join mode (public/job_id/private_server_link/share_link/auto_hop)",
+    )
+    p_add.add_argument("--job-id", default=None, help="Target server JobId (gameInstanceId)")
+    p_add.add_argument("--private-server", default=None, help="Private server linkCode or VIP URL")
+    p_add.add_argument("--share-code", default=None, help="Share link code or /share URL")
+    p_add.add_argument("--launch-data", default=None, help="Optional launchData (<=200 UTF-8 bytes)")
+    p_add.add_argument("--executor-workspace", default=None, help="Executor workspace path for heartbeat file")
+    p_add.add_argument("--cookie-ref", default=None, help="Cookie reference (env:VAR, file:PATH, or cookie)")
+    p_add.add_argument("--backup-cookies-file", default=None, help="Path to backup cookie pool file for 401 failover")
+    p_add.add_argument("--disabled", action="store_true", help="Add or mark this account as disabled")
+    p_add.set_defaults(func=_cmd_add_account)
+
+    # resolve-link
+    p_res = sub.add_parser(
+        "resolve-link",
+        help="Resolve a Roblox /share link URL or code to PlaceId, linkCode, and roblox:// URI",
+    )
+    p_res.add_argument("--url", required=True, help="Roblox share link URL or raw share code")
+    p_res.add_argument("--cookie", default=None, help="Cookie value or env:VAR / file:PATH reference")
+    p_res.add_argument("--api-base-url", default=None, help="Optional override for apis.roblox.com base URL")
+    p_res.add_argument("--json", action="store_true", help="Output resolved result as JSON")
+    p_res.set_defaults(func=_cmd_resolve_link)
+
+    # rotate-cookie
+    p_rot = sub.add_parser(
+        "rotate-cookie",
+        help="Rotate an account's .ROBLOSECURITY cookie from a backup pool file and verify via AuthClient",
+    )
+    p_rot.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_rot.add_argument("--account", required=True, help="Account id to rotate")
+    p_rot.add_argument("--pool-file", default=None, help="Backup cookie pool text file (defaults to account.backup_cookies_file)")
+    p_rot.add_argument("--out-file", default=None, help="Destination 0600 .cookie file (default: <config_dir>/.cookies/<account>.cookie)")
+    p_rot.add_argument("--users-base-url", default=None, help="Optional override for users.roblox.com API base URL")
+    p_rot.add_argument("--inject", action="store_true", help="Also inject rotated cookie into WebView SQLite (Root-only)")
+    p_rot.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override for --inject",
+    )
+    p_rot.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_rot.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_rot.add_argument("--dry-run", action="store_true", help="Verify next valid backup cookie without writing files or config")
+    p_rot.set_defaults(func=_cmd_rotate_cookie)
+
+    # sync-cookies
+    p_sync = sub.add_parser(
+        "sync-cookies",
+        help="Auto-extract cookies from all logged-in Roblox/Clone apps (Root) into config.json",
+    )
+    p_sync.add_argument(
+        "--config",
+        default="config.json",
+        help="Path to config.json to populate or update (default: config.json)",
+    )
+    p_sync.add_argument(
+        "--out-dir",
+        default=None,
+        help="Directory for 0600 per-package .cookie files (default: <config_dir>/.cookies)",
+    )
+    p_sync.add_argument(
+        "--users-base-url",
+        default=None,
+        help="Optional override for users.roblox.com API base URL",
+    )
+    p_sync.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip online Roblox AuthClient verification for extracted cookies",
+    )
+    p_sync.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Backend mode override (Root required for /data/data cookie extraction)",
+    )
+    p_sync.add_argument("--mock", action="store_true", help="Run against MockBackend")
+    p_sync.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_sync.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_sync.add_argument(
+        "--place-id",
+        type=int,
+        default=2753915549,
+        help="Default Place ID for newly discovered packages (default: 2753915549)",
+    )
+    p_sync.set_defaults(func=_cmd_sync_cookies)
+
+    # quick / wizard
+    p_quick = sub.add_parser(
+        "quick",
+        aliases=["wizard"],
+        help="Commercial shop-style 3-step Quick Setup Wizard (TK:MK:CK -> Game/SVV -> Deploy -> Run)",
+    )
+    p_quick.add_argument("--config", default="config.json", help="Destination config.json path (default: config.json)")
+    p_quick.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override",
+    )
+    p_quick.add_argument("--mock", action="store_true", help="Run wizard against MockBackend")
+    p_quick.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_quick.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_quick.add_argument(
+        "--users-base-url",
+        default=None,
+        help="Optional override for users.roblox.com API base URL",
+    )
+    p_quick.add_argument(
+        "--no-run",
+        action="store_true",
+        help="Skip 'Start Watchdog now?' prompt after setup completes",
+    )
+    p_quick.set_defaults(func=_cmd_quick)
+
+    # menu
+    p_menu = sub.add_parser(
+        "menu",
+        help=(
+            "Launch full Termux & Desktop interactive menu (1..11, 12/q Quick Setup, 0; "
+            "also default when invoked with no arguments)"
+        ),
+        description=(
+            "Full Termux & Desktop interactive control suite (1..11, 12/q, 0): "
+            "12/q Shop Quick Setup Wizard (TK:MK:CK -> Game/SVV -> Deploy -> Run), "
+            "1 Auto-Setup (with VIP/Share URL), 2 Deploy Lua Bridge, 3 Doctor & Scan Packages, "
+            "4 Run Watchdog + Web Dashboard, 5 Cookie Manager (Import/Check/Extract/Inject/Rotate/Assign/Sync), "
+            "6 Optimizer, FFlags & Screen-Check, 7 iOS Shortcuts Links, "
+            "8 Account Manager & Batch Map/VIP Switcher, "
+            "9 Test Rejoin / Resolve Link / Watchdog Settings / Shizuku Setup, "
+            "10 Discord Webhook & 2-Way Bot Configurator, "
+            "11 Termux 24/7 Runner, Tail Logs & Termux:Widget Shortcut, 0 Exit."
+        ),
+    )
+    p_menu.add_argument("--config", default="config.json", help="Default config.json path in menu")
+    p_menu.add_argument("--mock", action="store_true", help="Use MockBackend in menu actions")
+    p_menu.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override for menu actions",
+    )
+    p_menu.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_menu.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_menu.set_defaults(func=_cmd_menu)
+
+    # shouko / shk
+    p_shouko = sub.add_parser(
+        "shouko",
+        aliases=["shk"],
+        help="Launch Shouko Rejoin interface [1..20] across Termux and Desktop (no key/paywall)",
+    )
+    p_shouko.add_argument("--config", default="config.json", help="Default config.json path in Shouko menu")
+    p_shouko.add_argument("--mock", action="store_true", help="Use MockBackend in Shouko menu")
+    p_shouko.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override for Shouko menu",
+    )
+    p_shouko.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_shouko.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_shouko.set_defaults(func=_cmd_shouko)
+
+    # open-all-tabs
+    p_open_tabs = sub.add_parser(
+        "open-all-tabs",
+        help="Launch all enabled Roblox/Clone accounts sequentially (optional Freeform Multi-Window)",
+    )
+    p_open_tabs.add_argument("--config", required=True, help="Path to JSON configuration file")
+    p_open_tabs.add_argument(
+        "--freeform",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force Freeform Multi-Window mode (defaults to config freeform_multi_window)",
+    )
+    p_open_tabs.add_argument(
+        "--stagger",
+        type=float,
+        default=None,
+        help="Override stagger delay in seconds between tab launches",
+    )
+    p_open_tabs.add_argument("--mock", action="store_true", help="Execute launches via MockBackend")
+    p_open_tabs.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override",
+    )
+    p_open_tabs.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_open_tabs.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_open_tabs.set_defaults(func=_cmd_open_all_tabs)
+
+    # logout-cookie
+    p_logout_ck = sub.add_parser(
+        "logout-cookie",
+        help="Remove .ROBLOSECURITY rows from WebView SQLite Cookies DB (Root required for /data/data)",
+    )
+    p_logout_ck.add_argument("--package", required=True, help="Target Roblox/Clone package name")
+    p_logout_ck.add_argument("--db-path", default=None, help="Optional direct SQLite Cookies DB path")
+    p_logout_ck.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override (Root required for /data/data)",
+    )
+    p_logout_ck.add_argument("--mock", action="store_true", help="Run against MockBackend")
+    p_logout_ck.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_logout_ck.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_logout_ck.set_defaults(func=_cmd_logout_cookie)
+
+    # fix-cookie
+    p_fix_ck = sub.add_parser(
+        "fix-cookie",
+        help="Repair WebView SQLite Cookies permissions/WAL/SHM and normalize/verify .ROBLOSECURITY",
+    )
+    p_fix_ck.add_argument("--package", required=True, help="Target Roblox/Clone package name")
+    p_fix_ck.add_argument(
+        "--cookie",
+        default=None,
+        help="Optional cookie / TK:MK:CK / env:VAR / file:PATH to re-inject while repairing",
+    )
+    p_fix_ck.add_argument("--db-path", default=None, help="Optional direct SQLite Cookies DB path")
+    p_fix_ck.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify repaired cookie against Roblox AuthClient",
+    )
+    p_fix_ck.add_argument(
+        "--users-base-url",
+        default=None,
+        help="Optional override for users.roblox.com API base URL",
+    )
+    p_fix_ck.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend override (Root required for /data/data)",
+    )
+    p_fix_ck.add_argument("--mock", action="store_true", help="Run against MockBackend")
+    p_fix_ck.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_fix_ck.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_fix_ck.set_defaults(func=_cmd_fix_cookie)
+
+    # set-android-id
+    p_android_id = sub.add_parser(
+        "set-android-id",
+        help="Read (--show) or update settings_secure_android_id (16-hex random or custom)",
+    )
+    p_android_id.add_argument(
+        "--id",
+        dest="android_id",
+        default=None,
+        help="Explicit 16-hex Android ID (random valid 16-hex generated if omitted)",
+    )
+    p_android_id.add_argument(
+        "--show",
+        action="store_true",
+        help="Read and display current android_id without modifying",
+    )
+    p_android_id.add_argument("--dry-run", action="store_true", help="Compute target ID without applying")
+    p_android_id.add_argument("--mock", action="store_true", help="Execute against MockBackend")
+    p_android_id.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=BackendMode.AUTO.value,
+        help="Backend mode (default: auto)",
+    )
+    p_android_id.add_argument("--adb-serial", default=None, help="Optional ADB device serial")
+    p_android_id.add_argument("--rish-path", default=None, help="Optional path to Shizuku rish binary")
+    p_android_id.set_defaults(func=_cmd_set_android_id)
+
+    # install-boot
+    p_boot = sub.add_parser("install-boot", help="Install ~/.termux/boot/ auto-start script for Termux:Boot")
+    p_boot.add_argument("--config", default="config.json", help="Path to JSON configuration file (default: config.json)")
+    p_boot.add_argument("--boot-dir", default=None, help="Override Termux:Boot directory (default: ~/.termux/boot)")
+    p_boot.add_argument("--name", default="potato_rejoin.sh", help="Boot script filename (default: potato_rejoin.sh)")
+    boot_root_grp = p_boot.add_mutually_exclusive_group()
+    boot_root_grp.add_argument("--root", action="store_true", help="Launch via Root su -c inside Termux:Boot script")
+    boot_root_grp.add_argument("--non-root", action="store_true", help="Launch directly without Root su inside Termux:Boot script")
+    p_boot.add_argument(
+        "--backend",
+        choices=[m.value for m in BackendMode],
+        default=None,
+        help="Optional backend mode passed to `potato-rejoin run`",
+    )
+    p_boot.add_argument("--delay-sec", type=int, default=8, help="Boot startup delay in seconds 0..300 (default: 8)")
+    p_boot.add_argument("--no-wakelock", action="store_true", help="Do not call termux-wake-lock in the boot script")
+    p_boot.add_argument("--no-dashboard", action="store_true", help="Disable Web Dashboard when launching at boot")
+    p_boot.add_argument("--command-hint", default=None, help="Optional explicit launcher prefix command")
+    p_boot.set_defaults(func=_cmd_install_boot)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Entry point for `potato-rejoin` CLI and `python -m potato_rejoin`."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if getattr(args, "top_mock", False):
+        args.mock = True
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    func = getattr(args, "func", None)
+    if func is None:
+        return int(_cmd_menu(args))
+    return int(func(args))
+
+
+__all__ = [
+    "build_parser",
+    "main",
+    "render_tui_snapshot",
+]
