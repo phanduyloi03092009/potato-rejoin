@@ -204,13 +204,166 @@ def _print(cli: Any, text: str = "") -> None:
         print(text)
 
 
+_PASTE_PREFIX_SEQUENCES = ("\x1b[200~", "^[[200~")
+_PASTE_SUFFIX_SEQUENCES = ("\x1b[201~", "^[[201~")
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_COOKIE_LIST_FILE_EXTS = (".txt", ".cookie", ".list")
+
+
+def _sanitize_terminal_paste_input(raw: str) -> str:
+    """Strip ANSI/XTerm bracketed-paste wrappers and stray trailing `~` from paste."""
+    text = raw
+    has_paste_prefix = any(seq in text for seq in _PASTE_PREFIX_SEQUENCES)
+    has_paste_suffix = any(seq in text for seq in _PASTE_SUFFIX_SEQUENCES)
+    for seq in (*_PASTE_PREFIX_SEQUENCES, *_PASTE_SUFFIX_SEQUENCES):
+        text = text.replace(seq, "")
+    text = text.strip().lstrip("\ufeff").strip()
+    if has_paste_prefix and text.endswith("~"):
+        if len(text) > 1 or not has_paste_suffix:
+            text = text[:-1].strip()
+    return text
+
+
+def _normalize_user_path_input(raw: str) -> tuple[str, bool]:
+    """Strip matching surrounding quotes and optional `file:` prefix from a path input."""
+    text = raw.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    had_file_prefix = False
+    if text.lower().startswith("file:"):
+        had_file_prefix = True
+        rest = text[5:].strip()
+        if rest.startswith("///"):
+            tail = rest[3:]
+            if len(tail) >= 2 and tail[0].isalpha() and tail[1] == ":":
+                text = tail
+            else:
+                text = "/" + tail
+        elif rest.startswith("//"):
+            text = rest[2:]
+        else:
+            text = rest
+        while len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+            text = text[1:-1].strip()
+    return text, had_file_prefix
+
+
+def _looks_like_file_path(path_text: str, *, had_file_prefix: bool = False) -> bool:
+    if not path_text or len(path_text) >= 512 or ROBLOX_COOKIE_PREFIX in path_text:
+        return False
+    if had_file_prefix:
+        return True
+    if "://" in path_text:
+        return False
+    if path_text.startswith(("/", "./", "../", "~/", ".\\", "..\\", "~\\")):
+        return True
+    if _WINDOWS_DRIVE_PATH_RE.match(path_text):
+        return True
+    return path_text.lower().endswith(_COOKIE_LIST_FILE_EXTS)
+
+
+def _try_read_account_file_input(
+    cli: Any,
+    raw_line: str,
+) -> tuple[bool, list[dict[str, Optional[str]]], Optional[Path]]:
+    """Read an account/cookie file if *raw_line* is a path or existing file.
+
+    Returns ``(handled, entries, loaded_path)`` so callers skip ``parse_account_entry_line``
+    whenever the input was handled as a file path (success, missing, or permission error).
+    """
+    cand_str, had_file_prefix = _normalize_user_path_input(raw_line)
+    if (
+        not cand_str
+        or ROBLOX_COOKIE_PREFIX in raw_line
+        or ROBLOX_COOKIE_PREFIX in cand_str
+        or len(cand_str) >= 512
+    ):
+        return False, [], None
+
+    looks_like_path = _looks_like_file_path(cand_str, had_file_prefix=had_file_prefix)
+    try:
+        cand_path = Path(cand_str).expanduser()
+        is_file = cand_path.is_file()
+    except PermissionError as exc:
+        _print(
+            cli,
+            f"[WARN] Không có quyền đọc file {cand_str} ({exc}). "
+            "Trên Termux hãy chạy 'termux-setup-storage' hoặc chép file vào ~/storage/downloads/ rồi thử lại.",
+        )
+        return True, [], None
+    except (OSError, RuntimeError) as exc:
+        if looks_like_path:
+            _print(cli, f"[WARN] Không truy cập được file {cand_str}: {exc}")
+            return True, [], None
+        return False, [], None
+
+    if not is_file:
+        if looks_like_path:
+            _print(cli, f"[WARN] Không tìm thấy file: {cand_str}")
+            return True, [], None
+        return False, [], None
+
+    try:
+        file_entries = load_account_entries_from_file(cand_path)
+    except PermissionError as exc:
+        _print(
+            cli,
+            f"[WARN] Không có quyền đọc file {cand_str} ({exc}). "
+            "Trên Termux hãy chạy 'termux-setup-storage' hoặc chép file vào ~/storage/downloads/ rồi thử lại.",
+        )
+        return True, [], None
+    except (OSError, ValueError) as exc:
+        _print(cli, f"[WARN] Không đọc được file {cand_str}: {exc}")
+        return True, [], None
+
+    if not file_entries:
+        _print(cli, f"[WARN] File {cand_str} không chứa cookie/tài khoản nào.")
+        return True, [], None
+    return True, file_entries, cand_path
+
+
+def _is_guest_or_missing_cookie_extract(row: Mapping[str, Any]) -> bool:
+    if row.get("ok"):
+        return False
+    status = str(row.get("status") or "").strip().lower()
+    err = str(row.get("error") or "").lower()
+    if status == "not_found":
+        return True
+    if status == "extract_error" and (
+        "no .roblosecurity" in err or "guest" in err or "not logged" in err
+    ):
+        return True
+    return False
+
+
+def _print_guest_clone_cookie_hint(
+    cli: Any,
+    missing_pkgs: Sequence[str],
+    total_count: int,
+) -> None:
+    if not missing_pkgs:
+        return
+    _print(
+        cli,
+        f"[HINT] {len(missing_pkgs)}/{total_count} app Clone chưa đăng nhập tài khoản Roblox nào "
+        "(đang ở trạng thái Guest, chưa có .ROBLOSECURITY trong WebView).",
+    )
+    _print(
+        cli,
+        "       Hãy mở app Clone để đăng nhập trực tiếp trong app, hoặc dán TK:MK:CK / .ROBLOSECURITY "
+        "vào [8] Login via cookie hoặc [3] Shop Quick Setup.",
+    )
+
+
 def _prompt(cli: Any, prompt: str, default: str = "") -> str:
     prompter = getattr(cli, "_prompt_menu", None)
     if callable(prompter):
-        return str(prompter(prompt, default))
-    suffix = f" [{default}]" if default else ""
-    _print(cli, f"{prompt}{suffix}: ")
-    entered = input().lstrip("\ufeff").strip()
+        raw = str(prompter(prompt, default))
+    else:
+        suffix = f" [{default}]" if default else ""
+        _print(cli, f"{prompt}{suffix}: ")
+        raw = input()
+    entered = _sanitize_terminal_paste_input(raw)
     return entered if entered else default
 
 
@@ -3264,20 +3417,15 @@ def _wizard_collect_accounts(
             used_auto_sync = True
             break
 
-        # Support pasting a path to a .txt file containing TK:MK:CK or cookies.
-        if ROBLOX_COOKIE_PREFIX not in stripped and len(stripped) < 512:
-            try:
-                cand_path = Path(stripped).expanduser()
-                if cand_path.is_file():
-                    file_entries = load_account_entries_from_file(cand_path)
-                    for item in file_entries:
-                        entries_for_import.append(item)
-                        raw_cookies_by_input_idx.append(str(item["cookie"]))
-                    _print(cli, f"[OK] Đã đọc {len(file_entries)} tài khoản từ {cand_path}")
-                    continue
-            except (OSError, ValueError) as exc:
-                print(f"[WARN] Không đọc được file {stripped!r}: {exc}", file=sys.stderr)
-                continue
+        # Support pasting a path to a .txt/.cookie/.list file containing TK:MK:CK or cookies.
+        handled_file, file_entries, loaded_path = _try_read_account_file_input(cli, stripped)
+        if handled_file:
+            if loaded_path is not None:
+                for item in file_entries:
+                    entries_for_import.append(item)
+                    raw_cookies_by_input_idx.append(str(item["cookie"]))
+                _print(cli, f"[OK] Đã đọc {len(file_entries)} tài khoản từ {loaded_path}")
+            continue
 
         try:
             cookie, username_hint = parse_account_entry_line(stripped)
@@ -3330,6 +3478,12 @@ def _wizard_collect_accounts(
                 cli,
                 f"  [OK] {pkg} -> {acc_id} (user={uname or '-'}, status={row.get('status')}, cookie={masked})",
             )
+        guest_pkgs = [
+            str(row.get("package_name") or "")
+            for row in sync_results
+            if _is_guest_or_missing_cookie_extract(row)
+        ]
+        _print_guest_clone_cookie_hint(cli, guest_pkgs, len(sync_results))
         return accounts, False
 
     if not entries_for_import:
@@ -3826,16 +3980,24 @@ def _resolve_menu_backend(
             return None, str(exc)
 
     if cfg is not None and cfg.backend_mode != BackendMode.AUTO:
-        try:
-            return create_backend_fn(cfg.backend_mode, adb_serial=eff_serial, rish_path=eff_rish), None
-        except (BackendUnavailableError, ValueError) as exc:
-            return None, str(exc)
+        adb_unavailable_on_termux = (
+            cfg.backend_mode == BackendMode.ADB
+            and _is_termux_shell_env()
+            and shutil.which("adb") is None
+        )
+        if not adb_unavailable_on_termux:
+            try:
+                return create_backend_fn(cfg.backend_mode, adb_serial=eff_serial, rish_path=eff_rish), None
+            except (BackendUnavailableError, ValueError) as exc:
+                return None, str(exc)
 
     if callable(detect_fn):
         try:
             report = detect_fn(adb_serial=eff_serial, rish_path=eff_rish, probe=probe_env)
             rec = getattr(report, "recommended_mode", BackendMode.MOCK.value)
-            if rec != BackendMode.MOCK.value:
+            if rec != BackendMode.MOCK.value and not (
+                rec == BackendMode.ADB.value and _is_termux_shell_env() and shutil.which("adb") is None
+            ):
                 return create_backend_fn(rec, adb_serial=eff_serial, rish_path=eff_rish), None
             return None, "No live Android backend detected (use --mock for simulation)."
         except (BackendUnavailableError, ValueError) as exc:
@@ -4142,6 +4304,34 @@ def _shouko_start_auto_rejoin(
         if cfg is None:
             return
 
+    enabled_accounts = [acc for acc in cfg.accounts if acc.enabled]
+    if not enabled_accounts:
+        _print(
+            cli,
+            "[WARN] Config hiện có 0 tài khoản đang bật (enabled=true). "
+            "Hãy dùng [2] Setup Clone Tabs, [3] Shop Quick Setup hoặc [8] Login via cookie để thêm/bật tài khoản.",
+        )
+    else:
+        unset_cookie_refs: list[str] = []
+        for acc in enabled_accounts:
+            ref = str(acc.cookie_env_or_ref or "").strip()
+            env_name: Optional[str] = None
+            if ref.startswith("env:"):
+                env_name = ref[4:].strip()
+            elif _ENV_NAME_RE.match(ref) and ref.startswith("ROBLOX_COOKIE"):
+                env_name = ref
+            if env_name and not os.environ.get(env_name, "").strip():
+                unset_cookie_refs.append(f"{acc.id} ({ref})")
+        if unset_cookie_refs:
+            preview = ", ".join(unset_cookie_refs[:3])
+            extra = f" (+{len(unset_cookie_refs) - 3} khác)" if len(unset_cookie_refs) > 3 else ""
+            _print(
+                cli,
+                f"[WARN] {len(unset_cookie_refs)}/{len(enabled_accounts)} tài khoản đang dùng placeholder "
+                f"{preview}{extra} nhưng biến môi trường chưa được gán giá trị. "
+                "Hãy dùng [3] Shop Quick Setup hoặc [8] Login via cookie để nạp cookie thật.",
+            )
+
     cur_dur = str(cfg.run_duration_minutes) if cfg.run_duration_minutes is not None else "0"
     raw_dur = _prompt(
         cli,
@@ -4168,6 +4358,30 @@ def _shouko_start_auto_rejoin(
         default_mock or cfg.backend_mode == BackendMode.MOCK,
     )
 
+    eff_backend = default_backend
+    if (
+        not run_mock
+        and not eff_backend
+        and cfg.backend_mode == BackendMode.ADB
+        and _is_termux_shell_env()
+        and shutil.which("adb") is None
+    ):
+        resolved_b, _ = _resolve_menu_backend(
+            cli,
+            cfg,
+            default_backend,
+            default_serial,
+            default_rish,
+            default_mock,
+            probe_env=True,
+        )
+        if resolved_b is not None:
+            eff_backend = resolved_b.name
+            _print(
+                cli,
+                f"[INFO] Config dùng backend 'adb' nhưng Termux không có adb; chuyển sang backend '{eff_backend}'.",
+            )
+
     cli._cmd_run(
         argparse.Namespace(
             config=str(cfg_target),
@@ -4176,7 +4390,7 @@ def _shouko_start_auto_rejoin(
             no_tui=False,
             no_dashboard=False,
             open_browser=False,
-            backend=default_backend,
+            backend=eff_backend,
             adb_serial=default_serial,
             rish_path=default_rish,
             check_method=None,
@@ -4600,19 +4814,14 @@ def _shouko_login_via_cookie(
         stripped = raw_line.strip()
         if not stripped or stripped.lower() == "done":
             break
-        if ROBLOX_COOKIE_PREFIX not in stripped and len(stripped) < 512:
-            try:
-                cand = Path(stripped).expanduser()
-                if cand.is_file():
-                    file_entries = load_account_entries_from_file(cand)
-                    for item in file_entries:
-                        entries.append(item)
-                        raw_cookies.append(str(item["cookie"]))
-                    _print(cli, f"  [OK] Đọc {len(file_entries)} cookie từ {cand}")
-                    continue
-            except (OSError, ValueError) as exc:
-                print(f"[WARN] Không đọc được file {stripped!r}: {exc}", file=sys.stderr)
-                continue
+        handled_file, file_entries, loaded_path = _try_read_account_file_input(cli, stripped)
+        if handled_file:
+            if loaded_path is not None:
+                for item in file_entries:
+                    entries.append(item)
+                    raw_cookies.append(str(item["cookie"]))
+                _print(cli, f"  [OK] Đọc {len(file_entries)} cookie từ {loaded_path}")
+            continue
         try:
             ck, hint = parse_account_entry_line(stripped)
         except ValueError:
@@ -5252,11 +5461,12 @@ def _shouko_export_cookies(
         print(f"Invalid option: {exc}", file=sys.stderr)
         return
 
-    export_txt = _prompt(
+    raw_export_txt = _prompt(
         cli,
         "Xuất thêm ra file .txt (0600, bỏ trống=chỉ lưu .cookies/) / Export .txt path (optional)",
         "",
-    ).strip()
+    )
+    export_txt = _normalize_user_path_input(raw_export_txt)[0] if raw_export_txt.strip() else ""
 
     effective_users_url = os.environ.get("POTATO_USERS_BASE_URL")
     auth_client = (
@@ -5289,6 +5499,13 @@ def _shouko_export_cookies(
         )
         if export_txt and row.get("cookie"):
             exported_lines.append(str(row["cookie"]))
+
+    guest_pkgs = [
+        str(row.get("package_name") or "")
+        for row in results
+        if _is_guest_or_missing_cookie_extract(row)
+    ]
+    _print_guest_clone_cookie_hint(cli, guest_pkgs, len(results))
 
     if export_txt and exported_lines:
         export_path = Path(export_txt).expanduser()

@@ -13,6 +13,7 @@ import posixpath
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Optional, Union
@@ -92,10 +93,16 @@ def _exec_argv(argv: Sequence[str], *, timeout: float = 10.0) -> CommandResult:
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        timeout_msg = f"Command timed out after {timeout}s"
+        err_stripped = err.rstrip()
+        if err_stripped:
+            combined_err = err if timeout_msg in err else f"{err_stripped}\n{timeout_msg}"
+        else:
+            combined_err = timeout_msg
         return CommandResult(
             returncode=-1,
             stdout=out,
-            stderr=err or f"Command timed out after {timeout}s",
+            stderr=combined_err,
             timed_out=True,
         )
     except FileNotFoundError:
@@ -193,6 +200,56 @@ def _resolve_adb_binary() -> Optional[str]:
                     return str(cand)
             except OSError:
                 continue
+
+    return None
+
+
+_SU_FALLBACK_PATHS: tuple[str, ...] = ("/sbin/su", "/debug_ramdisk/su")
+
+
+def _is_effective_root() -> bool:
+    """Return True when the current POSIX process already runs with effective UID 0."""
+    if os.name == "nt" and sys.platform != "win32":
+        return False
+    geteuid = getattr(os, "geteuid", None)
+    if not callable(geteuid):
+        return False
+    try:
+        return int(geteuid()) == 0
+    except OSError:
+        return False
+
+
+def _su_candidate_exists(path: str) -> bool:
+    """Check whether *path* is an existing file/binary without touching `Path.is_file`."""
+    try:
+        if os.path.isfile(path):
+            return True
+        return os.path.exists(path) and not os.path.isdir(path)
+    except OSError:
+        return False
+
+
+def _resolve_su_binary(su_path: Optional[str] = None) -> Optional[str]:
+    """Locate `su`/`tsu` on PATH or Magisk fallback paths (`/sbin/su`, `/debug_ramdisk/su`)."""
+    raw = su_path.strip() if isinstance(su_path, str) else ""
+    if raw and raw != "su":
+        expanded = os.path.expanduser(raw)
+        if _su_candidate_exists(expanded):
+            return expanded
+        found = shutil.which(raw)
+        if found:
+            return found
+        return expanded
+
+    for name in ("su", "tsu"):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    for cand in _SU_FALLBACK_PATHS:
+        if _su_candidate_exists(cand):
+            return cand
 
     return None
 
@@ -476,8 +533,14 @@ class PrivilegeBackend(ABC):
 class RootBackend(PrivilegeBackend):
     """Android Root backend (`su -c ...`), full UID 0 privileges."""
 
-    def __init__(self, su_path: str = "su") -> None:
-        self._su_path = su_path
+    def __init__(self, su_path: Optional[str] = "su") -> None:
+        resolved = _resolve_su_binary(su_path)
+        fallback = su_path.strip() if isinstance(su_path, str) and su_path.strip() else "su"
+        self._su_path = resolved or fallback
+
+    @property
+    def su_path(self) -> str:
+        return self._su_path
 
     @property
     def name(self) -> str:
@@ -496,13 +559,20 @@ class RootBackend(PrivilegeBackend):
         return True
 
     def run_shell(self, cmd: str, timeout: float = 10.0) -> CommandResult:
-        return _exec_argv([self._su_path, "-c", cmd], timeout=timeout)
+        argv = (
+            ["sh", "-c", cmd]
+            if getattr(os, "geteuid", lambda: -1)() == 0
+            else [self._su_path, "-c", cmd]
+        )
+        return _exec_argv(argv, timeout=timeout)
 
     def capture_screencap_png(self) -> Optional[bytes]:
-        rc, stdout, _stderr, timed_out = _exec_argv_bytes(
-            [self._su_path, "-c", "screencap -p"],
-            timeout=15.0,
+        argv = (
+            ["sh", "-c", "screencap -p"]
+            if getattr(os, "geteuid", lambda: -1)() == 0
+            else [self._su_path, "-c", "screencap -p"]
         )
+        rc, stdout, _stderr, timed_out = _exec_argv_bytes(argv, timeout=15.0)
         if not timed_out and rc == 0 and stdout.startswith(_PNG_SIGNATURE):
             return stdout
         return self._capture_screencap_base64()
@@ -1357,7 +1427,9 @@ def detect_environment(
         )
         notes.append(playstore_warning)
 
-    resolved_su = shutil.which("su") or shutil.which("tsu")
+    is_effective_root = _is_effective_root()
+
+    resolved_su = _resolve_su_binary(None)
     resolved_rish = _resolve_rish_binary(rish_path)
     resolved_adb = _resolve_adb_binary()
     resolved_termux_am = shutil.which("termux-am")
@@ -1377,12 +1449,13 @@ def detect_environment(
     has_termux_am = resolved_termux_am is not None
     has_termux_wake_lock = resolved_wakelock is not None
 
-    root_available = False
+    root_available = is_effective_root
     shizuku_available = False
     adb_available = False
+    online_serials: list[str] = []
 
     if probe:
-        if has_su and is_android:
+        if not root_available and has_su and is_android and resolved_su:
             su_res = _exec_argv([resolved_su, "-c", "id"], timeout=2.5)
             root_available = su_res.ok and "uid=0" in su_res.stdout
             if not root_available:
@@ -1415,7 +1488,6 @@ def detect_environment(
                     adb_res = _exec_argv(argv, timeout=5.0)
                     adb_available = adb_res.ok and "device" in adb_res.stdout
             if not adb_available:
-                online_serials: list[str] = []
                 if target_serial is None:
                     dev_res = _exec_argv([resolved_adb, "devices"], timeout=5.0)
                     if dev_res.ok and dev_res.stdout:
@@ -1439,17 +1511,17 @@ def detect_environment(
         recommended_mode = BackendMode.ROOT.value
     elif shizuku_available:
         recommended_mode = BackendMode.SHIZUKU.value
-    elif adb_available:
+    elif adb_available or (not is_termux and bool(online_serials)):
         recommended_mode = BackendMode.ADB.value
-    elif has_rish:
-        recommended_mode = BackendMode.SHIZUKU.value
     elif is_termux and has_termux_am:
         recommended_mode = BackendMode.TERMUX_BASIC.value
-    elif has_adb:
-        recommended_mode = BackendMode.ADB.value
     else:
         recommended_mode = BackendMode.MOCK.value
-        notes.append("No Android privilege binary (su/rish/adb/termux-am) found; use `--mock` for simulation.")
+        notes.append(
+            "No usable Android privilege backend (su/rish/adb/termux-am) ready; use `--mock` for simulation."
+            if (has_su or has_rish or has_adb or has_termux_am)
+            else "No Android privilege binary (su/rish/adb/termux-am) found; use `--mock` for simulation."
+        )
 
     return EnvironmentReport(
         platform_system=sys_name,
@@ -1498,13 +1570,14 @@ def create_backend(
                 "Run with `--mock` for simulation or configure ADB/Shizuku/Root."
             )
         raw = chosen
-        if chosen == BackendMode.ROOT.value and env.binaries.get("su"):
+        if chosen == BackendMode.ROOT.value and resolved_su_path == "su" and env.binaries.get("su"):
             resolved_su_path = str(env.binaries["su"])
         if chosen == BackendMode.ADB.value and env.binaries.get("adb"):
             resolved_adb_path = str(env.binaries["adb"])
 
     if raw == BackendMode.ROOT.value:
-        return RootBackend(su_path=resolved_su_path)
+        su_bin = _resolve_su_binary(resolved_su_path) or resolved_su_path or "su"
+        return RootBackend(su_path=su_bin)
     if raw == BackendMode.SHIZUKU.value:
         return ShizukuBackend(rish_path=rish_path)
     if raw == BackendMode.ADB.value:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ ROBLOX_COOKIE_NAME = ".ROBLOSECURITY"
 ANDROID_COOKIE_RELATIVE_PATHS = (
     "app_webview/Default/Network/Cookies",
     "app_webview/Default/Cookies",
+    "app_webview/Network/Cookies",
+    "app_webview/Cookies",
 )
 _CHROMIUM_EPOCH_OFFSET_SEC = 11644473600
 
@@ -103,7 +106,10 @@ def validate_roblosecurity(cookie: str) -> bool:
         return False
     if not cookie.startswith(ROBLOX_COOKIE_PREFIX):
         return False
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == ";" for ch in cookie):
+    if any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in (";", '"', "'")
+        for ch in cookie
+    ):
         return False
     if len(cookie) < 48:
         return False
@@ -140,7 +146,9 @@ def _is_masked_cookie_placeholder(value: str) -> bool:
 def candidate_android_cookie_paths(package_name: str) -> list[str]:
     """Return known Chromium WebView SQLite cookie paths for an Android Roblox package."""
     pkg = validate_package_name(package_name)
-    return [f"/data/data/{pkg}/{rel}" for rel in ANDROID_COOKIE_RELATIVE_PATHS]
+    paths = [f"/data/data/{pkg}/{rel}" for rel in ANDROID_COOKIE_RELATIVE_PATHS]
+    paths.extend(f"/data/user/0/{pkg}/{rel}" for rel in ANDROID_COOKIE_RELATIVE_PATHS)
+    return paths
 
 
 def _chromium_utc_micros(offset_seconds: int = 0) -> int:
@@ -592,6 +600,15 @@ def _apply_android_cookie_permissions(
         )
 
 
+def _decode_remote_base64(raw_b64: str, *, context: str) -> bytes:
+    """Decode remote `base64` command stdout strictly, raising `RuntimeError` on corruption."""
+    compact = "".join((raw_b64 or "").split())
+    try:
+        return base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise RuntimeError(f"Failed to decode base64 {context}: {exc}") from exc
+
+
 def _pull_remote_optional_bytes(
     backend: Any,
     remote_path: str,
@@ -606,7 +623,7 @@ def _pull_remote_optional_bytes(
     if not raw_b64:
         return None
     try:
-        return base64.b64decode("".join(raw_b64.split()))
+        return base64.b64decode("".join(raw_b64.split()), validate=True)
     except Exception:
         return None
 
@@ -633,20 +650,48 @@ def _run_android_cookie_sqlite_op(
 
     # Create pre-mutation backup and pull Cookies + sidecars BEFORE deleting remote sidecars.
     bak_res = backend.run_shell(f"cp -p {q_remote} {q_backup}")
-    if bak_res.returncode != 0:
+    if getattr(bak_res, "timed_out", False) or bak_res.returncode != 0:
         raise RuntimeError(f"Failed to create remote cookie backup {backup_remote}: {bak_res.stderr}")
 
     pull_res = backend.run_shell(f"base64 {q_remote}", timeout=20.0)
-    if pull_res.returncode != 0 or not pull_res.stdout.strip():
+    if getattr(pull_res, "timed_out", False) or pull_res.returncode != 0 or not pull_res.stdout.strip():
         raise RuntimeError(f"Failed to read remote Cookies DB {remote_path}: {pull_res.stderr}")
 
-    raw_bytes = base64.b64decode("".join(pull_res.stdout.split()))
+    raw_bytes = _decode_remote_base64(
+        pull_res.stdout,
+        context=f"remote Cookies DB {remote_path}",
+    )
     wal_bytes = _pull_remote_optional_bytes(backend, f"{remote_path}-wal", timeout=15.0)
     shm_bytes = _pull_remote_optional_bytes(backend, f"{remote_path}-shm", timeout=15.0)
     journal_bytes = _pull_remote_optional_bytes(backend, f"{remote_path}-journal", timeout=15.0)
 
     if wal_bytes is not None and not isinstance(backend, MockBackend):
         backend.run_shell(f"cp -p {shlex.quote(remote_path + '-wal')} {shlex.quote(backup_remote + '-wal')}")
+
+    def _restore_remote_from_backup() -> str:
+        if isinstance(backend, MockBackend):
+            with tempfile.TemporaryDirectory(prefix="potato_cookie_restore_") as rdir:
+                restore_db = Path(rdir) / "Cookies.restore"
+                restore_db.write_bytes(raw_bytes)
+                push_bak = backend.push_file(restore_db, remote_path)
+                if wal_bytes is not None:
+                    restore_wal = Path(rdir) / "Cookies.restore-wal"
+                    restore_wal.write_bytes(wal_bytes)
+                    backend.push_file(restore_wal, f"{remote_path}-wal")
+                if not push_bak.ok:
+                    return f" (backup restore failed: {push_bak.stderr})"
+            return f" (restored from {backup_remote})"
+
+        rest_res = backend.run_shell(f"cp -p {q_backup} {q_remote}", timeout=15.0)
+        if getattr(rest_res, "timed_out", False) or rest_res.returncode != 0:
+            return f" (backup restore failed: {rest_res.stderr})"
+        if wal_bytes is not None:
+            backend.run_shell(
+                f"test -f {shlex.quote(backup_remote + '-wal')} && "
+                f"cp -p {shlex.quote(backup_remote + '-wal')} {shlex.quote(remote_path + '-wal')} || true",
+                timeout=10.0,
+            )
+        return f" (restored from {backup_remote})"
 
     with tempfile.TemporaryDirectory(prefix="potato_cookie_") as tmpdir:
         local_db = Path(tmpdir) / "Cookies"
@@ -684,46 +729,77 @@ def _run_android_cookie_sqlite_op(
             # Stream base64 in safe chunks via shell to avoid ARG_MAX limits on Android.
             chunk_size = 16384
             init_res = backend.run_shell(f": > {q_tmp}")
-            if init_res.returncode != 0:
+            if getattr(init_res, "timed_out", False) or init_res.returncode != 0:
                 raise RuntimeError(f"Failed to prepare temp DB on device: {init_res.stderr}")
 
             for offset in range(0, len(encoded_payload), chunk_size):
                 chunk = encoded_payload[offset : offset + chunk_size]
                 app_res = backend.run_shell(f"printf '%s' {shlex.quote(chunk)} >> {q_tmp}")
-                if app_res.returncode != 0:
+                if getattr(app_res, "timed_out", False) or app_res.returncode != 0:
                     backend.run_shell(f"rm -f {q_tmp}")
                     raise RuntimeError(
                         f"Failed streaming cookie DB chunk to device: {app_res.stderr}"
                     )
 
-            decode_res = backend.run_shell(f"base64 -d {q_tmp} > {q_remote} && rm -f {q_tmp}")
-            if decode_res.returncode != 0:
+            decode_res = backend.run_shell(
+                f"base64 -d {q_tmp} > {q_remote} && rm -f {q_tmp}",
+                timeout=20.0,
+            )
+            if getattr(decode_res, "timed_out", False) or decode_res.returncode != 0:
                 backend.run_shell(f"rm -f {q_tmp}")
+                restore_note = _restore_remote_from_backup()
                 raise RuntimeError(
-                    f"Failed decoding updated cookie DB on device: {decode_res.stderr}"
+                    f"Failed decoding updated cookie DB on device: {decode_res.stderr}{restore_note}"
                 )
 
     # Clear stale remote sidecars ONLY after local sqlite3 checkpoint/close and push succeeded.
     sidecars = _clear_remote_sqlite_sidecars(backend, remote_path)
-    _apply_android_cookie_permissions(backend, remote_path, owner_spec)
+    try:
+        _apply_android_cookie_permissions(backend, remote_path, owner_spec)
+    except Exception as exc:
+        restore_note = _restore_remote_from_backup()
+        raise RuntimeError(f"{exc}{restore_note}") from exc
 
-    # Readback verify written DB matches expected SHA-256 on device
+    # Readback verify written DB matches expected SHA-256 on device (fall back to `base64` if `sha256sum` is absent).
     verify_res = backend.run_shell(f"sha256sum {q_remote}")
-    if isinstance(backend, MockBackend) and not verify_res.stdout.strip():
-        readback_res = backend.run_shell(f"base64 {q_remote}", timeout=20.0)
-        if readback_res.returncode != 0 or not readback_res.stdout.strip():
-            readback_ok = False
-        else:
-            pulled_bytes = base64.b64decode("".join(readback_res.stdout.split()))
-            readback_ok = hashlib.sha256(pulled_bytes).hexdigest() == expected_sha256
+    verify_out = str(getattr(verify_res, "stdout", "") or "").strip()
+    has_sha256_digest = (
+        not getattr(verify_res, "timed_out", False)
+        and getattr(verify_res, "returncode", 1) == 0
+        and bool(re.search(r"\b[0-9a-f]{64}\b", verify_out.lower()))
+    )
+    if has_sha256_digest:
+        readback_ok = expected_sha256 in verify_out.lower()
+        readback_detail = f"{verify_res.stdout} {verify_res.stderr}".strip()
     else:
-        readback_ok = (
-            verify_res.returncode == 0
-            and expected_sha256 in verify_res.stdout.lower()
-        )
+        readback_res = backend.run_shell(f"base64 {q_remote}", timeout=20.0)
+        if (
+            getattr(readback_res, "timed_out", False)
+            or getattr(readback_res, "returncode", 1) != 0
+            or not (getattr(readback_res, "stdout", "") or "").strip()
+        ):
+            readback_ok = False
+            readback_detail = (
+                f"sha256sum={verify_res.stdout} {verify_res.stderr}; "
+                f"base64={readback_res.stdout} {readback_res.stderr}"
+            ).strip()
+        else:
+            try:
+                pulled_bytes = _decode_remote_base64(
+                    readback_res.stdout,
+                    context=f"readback of remote Cookies DB {remote_path}",
+                )
+            except RuntimeError as exc:
+                restore_note = _restore_remote_from_backup()
+                raise RuntimeError(f"{exc}{restore_note}") from exc
+            pulled_sha256 = hashlib.sha256(pulled_bytes).hexdigest()
+            readback_ok = pulled_sha256 == expected_sha256
+            readback_detail = f"expected={expected_sha256} actual={pulled_sha256}"
+
     if not readback_ok:
+        restore_note = _restore_remote_from_backup()
         raise RuntimeError(
-            f"Remote cookie DB SHA-256 verification failed after push: {verify_res.stdout} {verify_res.stderr}"
+            f"Remote cookie DB SHA-256 verification failed after push: {readback_detail}{restore_note}"
         )
 
     return remote_path, backup_remote, owner_spec, sidecars, local_result
@@ -834,17 +910,28 @@ def extract_cookie_sqlite(db_path: str | Path) -> CookieExtractResult:
         if not {"host_key", "name", "value", "encrypted_value"}.issubset(cols):
             raise ValueError(f"Database {path} does not have a valid Chromium cookies schema")
 
+        order_clauses = [
+            "CASE WHEN COALESCE(value, '') != '' THEN 0 ELSE 1 END",
+            "CASE WHEN host_key = ? THEN 0 ELSE 1 END",
+        ]
+        if "last_update_utc" in cols:
+            order_clauses.append("last_update_utc DESC")
+        order_clauses.append("rowid DESC")
+
         row = cur.execute(
             "SELECT host_key, name, value, encrypted_value FROM cookies "
             "WHERE (host_key = ? OR host_key = ?) AND name = ? "
-            "ORDER BY CASE WHEN host_key = ? THEN 0 ELSE 1 END LIMIT 1",
+            f"ORDER BY {', '.join(order_clauses)} LIMIT 1",
             (ROBLOX_COOKIE_HOST, "roblox.com", ROBLOX_COOKIE_NAME, ROBLOX_COOKIE_HOST),
         ).fetchone()
     finally:
         conn.close()
 
     if row is None:
-        raise ValueError(f"No {ROBLOX_COOKIE_NAME} cookie found in {path}")
+        raise ValueError(
+            f"No {ROBLOX_COOKIE_NAME} cookie found in {path} "
+            "(app may be in a guest/logged-out session)"
+        )
 
     host_key = str(row[0] or ROBLOX_COOKIE_HOST)
     name = str(row[1] or ROBLOX_COOKIE_NAME)
@@ -897,7 +984,10 @@ def extract_cookie(
     if getattr(pull_res, "timed_out", False) or pull_res.returncode != 0 or not pull_res.stdout.strip():
         raise RuntimeError(f"Failed to read remote Cookies DB {remote_path}: {pull_res.stderr}")
 
-    raw_bytes = base64.b64decode("".join(pull_res.stdout.split()))
+    raw_bytes = _decode_remote_base64(
+        pull_res.stdout,
+        context=f"remote Cookies DB {remote_path}",
+    )
 
     wal_bytes = _pull_remote_optional_bytes(backend, f"{remote_path}-wal", timeout=15.0)
     journal_bytes = _pull_remote_optional_bytes(backend, f"{remote_path}-journal", timeout=15.0)
@@ -1036,17 +1126,59 @@ def _parse_auth_user_info(
     return user_id, username, display_name
 
 
+_CSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?<>=]*[A-Za-z~@]"
+    r"|\^\[\[[0-9;?<>=]*[A-Za-z~@]"
+    r"|\[(?:200|201)~"
+    r"|\[<[0-9;]+[Mm]"
+)
+_BRACKETED_PASTE_MARKER_RE = re.compile(r"(?:\x1b|\^\[)?\[(?:200|201)~")
+_FIELD_QUOTED_HEAD_RE = re.compile(r'^(?:"[^"]*"|\'[^\']*\')\s*[:|]')
+
+
+def _strip_matching_outer_quotes(value: str) -> str:
+    text = value.strip()
+    while (
+        len(text) >= 2
+        and text[0] == text[-1]
+        and text[0] in ('"', "'")
+        and not _FIELD_QUOTED_HEAD_RE.match(text)
+    ):
+        text = text[1:-1].strip().lstrip("\ufeff").strip()
+    return text
+
+
+def _strip_single_trailing_paste_tilde(
+    text: str,
+    *,
+    had_paste_marker: bool,
+) -> str:
+    if text.endswith("~") and (had_paste_marker or ROBLOX_COOKIE_PREFIX in text):
+        return text[:-1].rstrip()
+    return text
+
+
 def parse_account_entry_line(raw_line: str) -> tuple[str, Optional[str]]:
     """Parse raw cookie, `.ROBLOSECURITY=...`, `TK:MK:CK`, `TK|MK|CK`, or `TK:CK`.
 
-    Returns ``(cookie, username_hint)`` after validating the cookie with
+    Strips XTerm bracketed-paste / mouse CSI escapes (`\\x1b[200~`, `\\x1b[201~`,
+    `\\x1b[...]`, literal `^[[200~` / `^[[201~`, and matching trailing stray `~`)
+    as well as matching outer quotes around the line or cookie value. Returns
+    ``(cookie, username_hint)`` after validating the cookie with
     ``validate_roblosecurity``. Any plaintext password (`MK`) is discarded
     immediately and never stored, logged, or returned.
     """
     if not isinstance(raw_line, str):
         raise ValueError("Account entry line must be a string")
 
-    text = raw_line.strip().lstrip("\ufeff").strip()
+    had_paste_marker = bool(_BRACKETED_PASTE_MARKER_RE.search(raw_line))
+    text = _CSI_ESCAPE_RE.sub("", raw_line)
+    text = text.strip().lstrip("\ufeff").strip()
+    text = _strip_single_trailing_paste_tilde(text, had_paste_marker=had_paste_marker)
+    text = _strip_matching_outer_quotes(text)
+    text = _strip_single_trailing_paste_tilde(text, had_paste_marker=had_paste_marker)
+    text = _strip_matching_outer_quotes(text)
+
     if not text or text.startswith("#"):
         raise ValueError("Empty or comment line is not a valid .ROBLOSECURITY entry")
 
@@ -1055,14 +1187,33 @@ def parse_account_entry_line(raw_line: str) -> tuple[str, Optional[str]]:
         raise ValueError("Line does not contain a valid .ROBLOSECURITY cookie")
 
     cookie = text[cookie_idx:].strip()
-    if not validate_roblosecurity(cookie):
-        raise ValueError("Invalid .ROBLOSECURITY cookie format")
 
     if cookie_idx == 0:
+        if cookie.endswith("~"):
+            cookie = cookie[:-1].strip()
+        if not validate_roblosecurity(cookie):
+            raise ValueError("Invalid .ROBLOSECURITY cookie format")
         return cookie, None
 
     head = text[:cookie_idx].rstrip()
     cookie_eq = f"{ROBLOX_COOKIE_NAME}="
+
+    if cookie.endswith(('"', "'")):
+        quote = cookie[-1]
+        if head.endswith(quote):
+            head = head[:-1].rstrip()
+            cookie = cookie[:-1].strip()
+        elif head.endswith(cookie_eq) and head[: -len(cookie_eq)].rstrip().endswith(quote):
+            before_eq = head[: -len(cookie_eq)].rstrip()[:-1].rstrip()
+            head = f"{before_eq}{cookie_eq}"
+            cookie = cookie[:-1].strip()
+
+    if cookie.endswith("~"):
+        cookie = cookie[:-1].strip()
+
+    if not validate_roblosecurity(cookie):
+        raise ValueError("Invalid .ROBLOSECURITY cookie format")
+
     if head.endswith(cookie_eq):
         before_eq = head[: -len(cookie_eq)].rstrip()
         if not before_eq:
@@ -1083,7 +1234,10 @@ def parse_account_entry_line(raw_line: str) -> tuple[str, Optional[str]]:
     else:
         tk = meta
 
-    username_hint = tk.strip() or None
+    tk_clean = _strip_matching_outer_quotes(tk)
+    if tk_clean and (tk_clean[0] in ('"', "'") or tk_clean[-1] in ('"', "'")):
+        raise ValueError("Unmatched quote in account/cookie entry")
+    username_hint = tk_clean.strip() or None
     return cookie, username_hint
 
 
