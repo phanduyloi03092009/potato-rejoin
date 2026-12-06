@@ -178,21 +178,21 @@ EOF
         fi
     fi
 
-    # 3. Install python and curl (plus tsu on Root) when pkg/apt-get is available
+    # 3. Install python, curl, and openssl (plus tsu on Root) when pkg/apt-get is available
     if [ "$skip_pkg" -eq 0 ] && [ "$is_termux" -eq 1 ]; then
         if command -v pkg >/dev/null 2>&1; then
-            printf '[STEP] Updating Termux packages and installing python + curl...\n'
-            if ! (TERMUX_PKG_NO_MIRROR_SELECT=1 pkg update -y && TERMUX_PKG_NO_MIRROR_SELECT=1 pkg install -y python curl); then
+            printf '[STEP] Updating Termux packages and installing python + curl + openssl...\n'
+            if ! (TERMUX_PKG_NO_MIRROR_SELECT=1 pkg update -y && TERMUX_PKG_NO_MIRROR_SELECT=1 pkg install -y python curl openssl); then
                 if command -v apt-get >/dev/null 2>&1; then
                     printf '[WARN] pkg failed; falling back to apt-get...\n'
                     apt-get update -y || true
-                    apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl || true
+                    apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl || true
                 fi
             fi
         elif command -v apt-get >/dev/null 2>&1; then
-            printf '[STEP] Installing python and curl via apt-get...\n'
+            printf '[STEP] Installing python, curl, and openssl via apt-get...\n'
             apt-get update -y || true
-            apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl || true
+            apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python curl openssl || true
         fi
     fi
 
