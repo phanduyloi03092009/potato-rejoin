@@ -37,33 +37,54 @@ echo.
 
 set "CHOICE="
 set /p "CHOICE=Select option [1/2/3/4/5/0] (default 1): "
+setlocal EnableDelayedExpansion
 if not defined CHOICE set "CHOICE=1"
-set "CHOICE=%CHOICE:"=%"
-set "CHOICE=%CHOICE: =%"
+set "CHOICE=!CHOICE:"=!"
+set "CHOICE=!CHOICE: =!"
 if not defined CHOICE set "CHOICE=1"
 
-if "%CHOICE%"=="0" (
+if "!CHOICE!"=="0" (
+    endlocal
     echo Exited.
     exit /b 0
 )
-if "%CHOICE%"=="1" (
-    call :run_potato menu
-    exit /b %ERRORLEVEL%
+if "!CHOICE!"=="1" (
+    endlocal
+    goto opt_menu
 )
-if "%CHOICE%"=="2" (
-    call "%REPO_ROOT%\scripts\start_windows_adb.bat"
-    exit /b %ERRORLEVEL%
+if "!CHOICE!"=="2" (
+    endlocal
+    goto opt_adb
 )
-if "%CHOICE%"=="3" goto run_mock_demo
-if "%CHOICE%"=="4" (
-    echo [STEP] Building standalone dist\potato-rejoin.pyz...
-    %PY_CMD% "%REPO_ROOT%\scripts\build_zipapp.py"
-    exit /b %ERRORLEVEL%
+if "!CHOICE!"=="3" (
+    endlocal
+    goto run_mock_demo
 )
-if "%CHOICE%"=="5" goto host_lan_installer
+if "!CHOICE!"=="4" (
+    endlocal
+    goto opt_build_pyz
+)
+if "!CHOICE!"=="5" (
+    endlocal
+    goto host_lan_installer
+)
 
-echo [ERROR] Invalid selection: %CHOICE%
+echo [ERROR] Invalid selection: !CHOICE!
+endlocal
 exit /b 1
+
+:opt_menu
+call :run_potato menu
+exit /b %ERRORLEVEL%
+
+:opt_adb
+call "%REPO_ROOT%\scripts\start_windows_adb.bat"
+exit /b %ERRORLEVEL%
+
+:opt_build_pyz
+echo [STEP] Building standalone dist\potato-rejoin.pyz...
+%PY_CMD% "%REPO_ROOT%\scripts\build_zipapp.py"
+exit /b %ERRORLEVEL%
 
 :host_lan_installer
 echo [STEP] Starting 1-Line Termux LAN Installer (scripts\serve_termux.py)...
@@ -106,7 +127,7 @@ exit /b 0
 set "PY_CMD="
 where py >nul 2>&1
 if not errorlevel 1 (
-    py -3 -c "import sys" >nul 2>&1
+    py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
     if not errorlevel 1 (
         set "PY_CMD=py -3"
         exit /b 0
@@ -114,7 +135,7 @@ if not errorlevel 1 (
 )
 where python >nul 2>&1
 if not errorlevel 1 (
-    python -c "import sys" >nul 2>&1
+    python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
     if not errorlevel 1 (
         set "PY_CMD=python"
         exit /b 0
@@ -122,7 +143,7 @@ if not errorlevel 1 (
 )
 where python3 >nul 2>&1
 if not errorlevel 1 (
-    python3 -c "import sys" >nul 2>&1
+    python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
     if not errorlevel 1 (
         set "PY_CMD=python3"
         exit /b 0
