@@ -19,9 +19,13 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
+import serve_termux  # type: ignore[import-not-found]
 from potato_rejoin import cli, install_termux_boot_script, termux_menu
 
 
@@ -37,6 +41,46 @@ def _extract_shouko_shim_source(setup_text: str) -> str:
 
 
 class RemoteSetupAndBootTests(unittest.TestCase):
+    def _assert_noninteractive_pkg_and_apt(self, script_text: str) -> None:
+        pkg_python_lines = [
+            line
+            for line in script_text.splitlines()
+            if "pkg install -y" in line and "python" in line
+        ]
+        self.assertGreaterEqual(len(pkg_python_lines), 1)
+        for line in pkg_python_lines:
+            self.assertIn('-o Dpkg::Options::="--force-confdef"', line)
+            self.assertIn('-o Dpkg::Options::="--force-confold"', line)
+            self.assertIn("python curl openssl", line)
+            self.assertIn("</dev/null", line)
+
+        pkg_tsu_lines = [
+            line
+            for line in script_text.splitlines()
+            if "TERMUX_PKG_NO_MIRROR_SELECT=1" in line and "pkg install -y" in line and "tsu" in line
+        ]
+        self.assertGreaterEqual(len(pkg_tsu_lines), 1)
+        for line in pkg_tsu_lines:
+            self.assertIn('-o Dpkg::Options::="--force-confdef"', line)
+            self.assertIn('-o Dpkg::Options::="--force-confold"', line)
+            self.assertIn("</dev/null", line)
+
+        for line in script_text.splitlines():
+            if "pkg update -y" in line or "apt-get update -y" in line:
+                self.assertIn("</dev/null", line)
+
+        apt_python_lines = [
+            line
+            for line in script_text.splitlines()
+            if "apt-get install -y" in line and "python" in line
+        ]
+        self.assertGreaterEqual(len(apt_python_lines), 2)
+        for line in apt_python_lines:
+            self.assertIn('-o Dpkg::Options::="--force-confdef"', line)
+            self.assertIn('-o Dpkg::Options::="--force-confold"', line)
+            self.assertIn("python curl openssl", line)
+            self.assertIn("</dev/null", line)
+
     def test_gitignore_blocks_secrets_and_large_apks_while_tracking_pyz(self) -> None:
         gi_path = REPO_ROOT / ".gitignore"
         self.assertTrue(gi_path.is_file(), ".gitignore missing at repo root")
@@ -72,15 +116,7 @@ class RemoteSetupAndBootTests(unittest.TestCase):
         self.assertIn("install_termux_shortcut_and_alias", text)
         self.assertIn("setup_shizuku_pair_in_termux", text)
         self.assertIn("shouko.py", text)
-        self.assertIn("pkg install -y python curl openssl", text)
-        apt_python_lines = [
-            line
-            for line in text.splitlines()
-            if "apt-get install -y" in line and "python" in line
-        ]
-        self.assertGreaterEqual(len(apt_python_lines), 2)
-        for line in apt_python_lines:
-            self.assertIn("python curl openssl", line)
+        self._assert_noninteractive_pkg_and_apt(text)
         # Sourcing `. <(curl ...)` must never execute set -eu at top level.
         for line in text.splitlines():
             stripped = line.strip()
@@ -88,6 +124,11 @@ class RemoteSetupAndBootTests(unittest.TestCase):
                 stripped.startswith("set -e") or stripped.startswith("set -u"),
                 f"setup.sh must stay safe when sourced via `. <(curl ...)`; found {line!r}",
             )
+
+    def test_serve_termux_installer_script_uses_noninteractive_dpkg_options(self) -> None:
+        script = serve_termux.build_installer_script("http://192.168.1.42:8090")
+        self.assertNotIn("\r", script)
+        self._assert_noninteractive_pkg_and_apt(script)
 
     def test_shouko_shim_in_setup_sh_forwards_args_and_defaults_to_shouko(self) -> None:
         pyz_path = REPO_ROOT / "dist" / "potato-rejoin.pyz"
