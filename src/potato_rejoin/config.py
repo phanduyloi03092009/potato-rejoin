@@ -100,9 +100,12 @@ def _parse_account(raw: Any, index: int) -> AccountProfile:
     norm_share_code: Optional[str] = raw_share_code
     if raw_share_code is not None and raw_share_code.strip():
         try:
-            norm_share_code, _link_type = parse_share_link_input(raw_share_code)
+            parsed_share_code, link_type = parse_share_link_input(raw_share_code)
         except ValueError as exc:
             raise ValueError(f"{prefix}.share_code: {exc}") from None
+        norm_share_code = (
+            parsed_share_code if link_type == "Server" else raw_share_code.strip()
+        )
 
     raw_place_id = _get_field(raw, "place_id")
     if raw_place_id is UNSET:
@@ -514,11 +517,23 @@ def validate_config(cfg: PotatoConfig) -> None:
         except Exception:
             errors.append(f"backend_mode: invalid mode {cfg.backend_mode!r}")
 
-    if cfg.adb_serial is not None and (not isinstance(cfg.adb_serial, str) or not cfg.adb_serial.strip()):
-        errors.append("adb_serial: must be null or a non-empty string")
+    if cfg.adb_serial is not None and (
+        not isinstance(cfg.adb_serial, str)
+        or not cfg.adb_serial.strip()
+        or "\x00" in cfg.adb_serial
+        or "\n" in cfg.adb_serial
+        or "\r" in cfg.adb_serial
+    ):
+        errors.append("adb_serial: must be null or a non-empty string without NUL/newlines")
 
-    if cfg.rish_path is not None and (not isinstance(cfg.rish_path, str) or not cfg.rish_path.strip()):
-        errors.append("rish_path: must be null or a non-empty string")
+    if cfg.rish_path is not None and (
+        not isinstance(cfg.rish_path, str)
+        or not cfg.rish_path.strip()
+        or "\x00" in cfg.rish_path
+        or "\n" in cfg.rish_path
+        or "\r" in cfg.rish_path
+    ):
+        errors.append("rish_path: must be null or a non-empty string without NUL/newlines")
 
     if not _is_finite_number(cfg.poll_interval_sec) or cfg.poll_interval_sec <= 0:
         errors.append(f"poll_interval_sec: must be > 0 (got {cfg.poll_interval_sec!r})")
@@ -565,11 +580,8 @@ def validate_config(cfg: PotatoConfig) -> None:
             elif item not in seen_prefixes:
                 seen_prefixes.add(item)
                 deduped_prefixes.append(item)
-        if prefixes_valid:
-            if not deduped_prefixes:
-                errors.append("package_prefixes: must contain at least one non-empty prefix")
-            elif len(deduped_prefixes) != len(cfg.package_prefixes):
-                cfg.package_prefixes[:] = deduped_prefixes
+        if prefixes_valid and not deduped_prefixes:
+            errors.append("package_prefixes: must contain at least one non-empty prefix")
 
     if not isinstance(cfg.freeform_multi_window, bool):
         errors.append(
@@ -611,6 +623,10 @@ def validate_config(cfg: PotatoConfig) -> None:
                 elif not isinstance(v, (bool, int, float, str)):
                     errors.append(
                         f"optimizer.fflags_allowlist_safe[{k!r}]: unsupported value type {type(v).__name__}"
+                    )
+                elif isinstance(v, float) and not math.isfinite(v):
+                    errors.append(
+                        f"optimizer.fflags_allowlist_safe[{k!r}]: float value must be finite (got {v!r})"
                     )
 
     # Validate ServerConfig
@@ -730,6 +746,28 @@ def validate_config(cfg: PotatoConfig) -> None:
             if acc.username is not None and (not isinstance(acc.username, str) or not acc.username.strip()):
                 errors.append(f"{prefix}.username: must be null or a non-empty string")
 
+            if acc.executor_workspace is not None:
+                if (
+                    not isinstance(acc.executor_workspace, str)
+                    or "\x00" in acc.executor_workspace
+                    or "\n" in acc.executor_workspace
+                    or "\r" in acc.executor_workspace
+                ):
+                    errors.append(
+                        f"{prefix}.executor_workspace: must be null or a path string without NUL/newlines"
+                    )
+
+            if acc.cookie_env_or_ref is not None:
+                if (
+                    not isinstance(acc.cookie_env_or_ref, str)
+                    or "\x00" in acc.cookie_env_or_ref
+                    or "\n" in acc.cookie_env_or_ref
+                    or "\r" in acc.cookie_env_or_ref
+                ):
+                    errors.append(
+                        f"{prefix}.cookie_env_or_ref: must be null or a string without NUL/newlines"
+                    )
+
             if acc.backup_cookies_file is not None:
                 if (
                     not isinstance(acc.backup_cookies_file, str)
@@ -808,12 +846,16 @@ def validate_config(cfg: PotatoConfig) -> None:
         raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token!r}")
+
+
 def load_config(path: str | Path) -> PotatoConfig:
     """Read, parse, and validate a JSON configuration file from *path*."""
     target = Path(path)
-    raw_text = target.read_text(encoding="utf-8")
+    raw_text = target.read_text(encoding="utf-8-sig")
     try:
-        parsed = json.loads(raw_text)
+        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in {target}: {exc}") from exc
     return config_from_dict(parsed)
@@ -823,22 +865,32 @@ def save_config(cfg: PotatoConfig, path: str | Path) -> Path:
     """Validate *cfg* and write it atomically to *path* via temp file + ``os.replace``."""
     validate_config(cfg)
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     payload = config_to_dict(cfg)
+    if isinstance(payload.get("package_prefixes"), list):
+        payload["package_prefixes"] = list(dict.fromkeys(payload["package_prefixes"]))
+    encoded = (
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
 
+    try:
+        if target.is_file() and target.stat().st_size == len(encoded):
+            if target.read_bytes() == encoded:
+                return target
+    except OSError:
+        pass
+
+    target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Optional[str] = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=str(target.parent),
             prefix=f".{target.name}.",
             suffix=".tmp",
             delete=False,
         ) as handle:
             tmp_path = handle.name
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)

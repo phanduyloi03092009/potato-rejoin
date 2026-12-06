@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
+import math
+import os
 from pathlib import Path
 import posixpath
 import shlex
+import stat as stat_mod
 import threading
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -16,6 +19,60 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from .models import AccountProfile, DetectionEvent, HeartbeatPayload
 
 DEFAULT_HEARTBEAT_FILENAME = "potato_heartbeat.json"
+
+_LOCAL_HB_CACHE_MAX = 256
+_LOCAL_HB_CACHE_LOCK = threading.Lock()
+_LOCAL_HB_CACHE: dict[str, tuple[int, int, int, int, float, HeartbeatPayload]] = {}
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant in heartbeat: {token!r}")
+
+
+def _is_scoped_workspace_path(workspace: str, package_name: str) -> bool:
+    if not workspace or not package_name:
+        return False
+    norm = workspace.replace("\\", "/").lower()
+    return f"/android/data/{package_name.strip().lower()}/" in norm
+
+
+def _is_mock_backend(backend: Any) -> bool:
+    return hasattr(backend, "_files")
+
+
+def _is_adb_backend(backend: Any) -> bool:
+    return getattr(backend, "name", None) == "adb" or type(backend).__name__ == "AdbBackend"
+
+
+def _evict_local_hb_cache(cache_key: str) -> None:
+    with _LOCAL_HB_CACHE_LOCK:
+        _LOCAL_HB_CACHE.pop(cache_key, None)
+
+
+def _scan_local_workspace_heartbeats(ws_str: str) -> list[str]:
+    """Scan a local workspace path with minimal syscalls; raises OSError if inaccessible."""
+    st = os.stat(ws_str)
+    if stat_mod.S_ISREG(st.st_mode):
+        base = os.path.basename(ws_str)
+        if base.startswith("potato_heartbeat") and base.lower().endswith(".json"):
+            with open(ws_str, "rb"):
+                pass
+            return [ws_str]
+        return []
+    if stat_mod.S_ISDIR(st.st_mode):
+        matched: list[str] = []
+        with os.scandir(ws_str) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith("potato_heartbeat") and name.lower().endswith(".json"):
+                    try:
+                        if entry.is_file():
+                            matched.append(entry.path)
+                    except OSError:
+                        continue
+        matched.sort()
+        return matched
+    return []
 
 
 @dataclass(frozen=True)
@@ -81,7 +138,7 @@ def parse_heartbeat_json(
     if not cleaned:
         raise ValueError("Heartbeat JSON is empty")
 
-    data = json.loads(cleaned)
+    data = json.loads(cleaned, parse_constant=_reject_non_finite_json)
     if not isinstance(data, Mapping):
         raise ValueError(f"Expected JSON object for heartbeat, got {type(data).__name__}")
 
@@ -115,7 +172,7 @@ def read_workspace_heartbeat(
         raise ValueError("retries must be >= 0")
 
     target_str = resolve_heartbeat_path(workspace_or_file, filename=filename)
-    local_path = None if file_reader is not None else Path(target_str)
+    cache_key = os.path.abspath(target_str) if file_reader is None else ""
     last_error: Optional[str] = None
     last_mtime: Optional[float] = None
 
@@ -132,26 +189,84 @@ def read_workspace_heartbeat(
                         missing=True,
                         error=f"Heartbeat file not readable or missing: {target_str}",
                     )
-            else:
-                assert local_path is not None
-                if not local_path.exists():
-                    return HeartbeatReadResult(
-                        ok=False,
-                        payload=None,
-                        path=target_str,
-                        missing=True,
-                        error=f"Heartbeat file not found: {target_str}",
-                    )
-                stat_res = local_path.stat()
-                last_mtime = float(stat_res.st_mtime)
-                raw_text = local_path.read_text(encoding="utf-8", errors="replace")
+                payload = parse_heartbeat_json(
+                    raw_text,
+                    source="workspace_file",
+                    received_at=read_time,
+                    fallback_ts=None,
+                )
+                return HeartbeatReadResult(
+                    ok=True,
+                    payload=payload,
+                    path=target_str,
+                    file_mtime=None,
+                )
 
+            stat_res = os.stat(target_str)
+            mtime_ns = stat_res.st_mtime_ns
+            ctime_ns = stat_res.st_ctime_ns
+            size = stat_res.st_size
+            ino = stat_res.st_ino
+            last_mtime = float(stat_res.st_mtime)
+
+            with _LOCAL_HB_CACHE_LOCK:
+                cached = _LOCAL_HB_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and cached[0] == mtime_ns
+                    and cached[1] == ctime_ns
+                    and cached[2] == size
+                    and cached[3] == ino
+                ):
+                    del _LOCAL_HB_CACHE[cache_key]
+                    _LOCAL_HB_CACHE[cache_key] = cached
+                    return HeartbeatReadResult(
+                        ok=True,
+                        payload=replace(cached[5], received_at=read_time),
+                        path=target_str,
+                        file_mtime=cached[4],
+                    )
+
+            with open(target_str, "rb") as handle:
+                fstat_before = os.fstat(handle.fileno())
+                raw_bytes = handle.read()
+                fstat_after = os.fstat(handle.fileno())
+
+            last_mtime = float(fstat_after.st_mtime)
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
             payload = parse_heartbeat_json(
                 raw_text,
                 source="workspace_file",
                 received_at=read_time,
                 fallback_ts=last_mtime,
             )
+            before_key = (
+                fstat_before.st_mtime_ns,
+                fstat_before.st_ctime_ns,
+                fstat_before.st_size,
+                fstat_before.st_ino,
+            )
+            after_key = (
+                fstat_after.st_mtime_ns,
+                fstat_after.st_ctime_ns,
+                fstat_after.st_size,
+                fstat_after.st_ino,
+            )
+            if before_key == after_key and len(raw_bytes) == fstat_before.st_size:
+                snapshot_payload = replace(payload)
+                with _LOCAL_HB_CACHE_LOCK:
+                    _LOCAL_HB_CACHE.pop(cache_key, None)
+                    if len(_LOCAL_HB_CACHE) >= _LOCAL_HB_CACHE_MAX:
+                        oldest_key = next(iter(_LOCAL_HB_CACHE))
+                        del _LOCAL_HB_CACHE[oldest_key]
+                    _LOCAL_HB_CACHE[cache_key] = (
+                        after_key[0],
+                        after_key[1],
+                        after_key[2],
+                        after_key[3],
+                        last_mtime,
+                        snapshot_payload,
+                    )
             return HeartbeatReadResult(
                 ok=True,
                 payload=payload,
@@ -159,6 +274,8 @@ def read_workspace_heartbeat(
                 file_mtime=last_mtime,
             )
         except FileNotFoundError:
+            if cache_key:
+                _evict_local_hb_cache(cache_key)
             return HeartbeatReadResult(
                 ok=False,
                 payload=None,
@@ -166,7 +283,14 @@ def read_workspace_heartbeat(
                 missing=True,
                 error=f"Heartbeat file not found: {target_str}",
             )
-        except (json.JSONDecodeError, ValueError, OSError) as exc:
+        except PermissionError as exc:
+            if cache_key:
+                _evict_local_hb_cache(cache_key)
+            last_error = str(exc)
+            break
+        except (json.JSONDecodeError, ValueError, OverflowError, OSError) as exc:
+            if cache_key:
+                _evict_local_hb_cache(cache_key)
             last_error = str(exc)
             if attempt < retries and retry_delay_sec > 0:
                 sleep_fn(retry_delay_sec)
@@ -203,13 +327,11 @@ def _discover_workspace_heartbeat_files(
 
     effective_reader = file_reader
     if effective_reader is None and effective_backend is not None:
-        if hasattr(effective_backend, "_files"):
-            effective_reader = getattr(effective_backend, "read_file", None)
-        elif ws_str.startswith("/") or not Path(ws_str).exists():
+        if _is_mock_backend(effective_backend) or _is_adb_backend(effective_backend):
             effective_reader = getattr(effective_backend, "read_file", None)
 
     # 1. MockBackend virtual filesystem (supports multiple per-UserId JSON files without shell glob)
-    if effective_backend is not None and hasattr(effective_backend, "_files"):
+    if effective_backend is not None and _is_mock_backend(effective_backend):
         virtual_files = getattr(effective_backend, "_files", None)
         if isinstance(virtual_files, Mapping):
             norm_ws = posixpath.normpath(ws_str)
@@ -220,7 +342,7 @@ def _discover_workspace_heartbeat_files(
             for raw_key in keys_snapshot:
                 norm_key = posixpath.normpath(str(raw_key))
                 fname = posixpath.basename(norm_key)
-                if not (fname.startswith("potato_heartbeat") and fname.endswith(".json")):
+                if not (fname.startswith("potato_heartbeat") and fname.lower().endswith(".json")):
                     continue
                 if norm_key == norm_ws or posixpath.dirname(norm_key) == norm_ws:
                     matched.append(norm_key)
@@ -228,27 +350,29 @@ def _discover_workspace_heartbeat_files(
                 effective_backend, "read_file", None
             )
 
-    # 2. Local filesystem (host tests, Termux direct storage access, or non-virtual paths)
+    # 2. Local filesystem (host tests, Termux direct storage access for `/...` paths on non-Mock/non-ADB)
     if effective_reader is None:
-        ws_path = Path(ws_str)
         try:
-            if ws_path.is_file():
-                if (
-                    ws_path.name.startswith("potato_heartbeat")
-                    and ws_path.suffix.lower() == ".json"
-                ):
-                    return [str(ws_path)], None
-                return [], None
-            if ws_path.is_dir():
-                matched_local = [
-                    str(p)
-                    for p in sorted(ws_path.glob("potato_heartbeat*.json"))
-                    if p.is_file()
-                ]
+            matched_local = _scan_local_workspace_heartbeats(ws_str)
+            if matched_local:
+                return matched_local, None
+            # Android 11+ FUSE without MANAGE_EXTERNAL_STORAGE can return 0 entries with no OSError;
+            # fall back to privileged shell `ls -1` when a Root/Shizuku backend is available.
+            geteuid = getattr(os, "geteuid", None)
+            is_effective_root = callable(geteuid) and geteuid() == 0
+            if (
+                ws_str.startswith("/")
+                and effective_backend is not None
+                and bool(getattr(effective_backend, "can_force_stop", False))
+                and not is_effective_root
+            ):
+                effective_reader = getattr(effective_backend, "read_file", None)
+            else:
                 return matched_local, None
         except OSError:
-            return [], None
-        return [], None
+            if effective_backend is None:
+                return [], None
+            effective_reader = getattr(effective_backend, "read_file", None)
 
     # 3. Root / Shizuku / ADB backend via shell `ls -1 <workspace>/potato_heartbeat*.json`
     if effective_backend is not None and callable(getattr(effective_backend, "run_shell", None)):
@@ -274,7 +398,7 @@ def _discover_workspace_heartbeat_files(
             if "no such file" in lower or "cannot access" in lower:
                 continue
             fname = posixpath.basename(line)
-            if not (fname.startswith("potato_heartbeat") and fname.endswith(".json")):
+            if not (fname.startswith("potato_heartbeat") and fname.lower().endswith(".json")):
                 continue
             full_path = line if line.startswith("/") else f"{ws_clean}/{fname}"
             matched_remote.append(full_path)
@@ -303,6 +427,17 @@ def read_all_workspace_heartbeats(
         file_reader=file_reader,
         backend=backend,
     )
+    fallback_reader: Optional[Callable[[str], Optional[str]]] = None
+    if (
+        effective_reader is None
+        and backend is not None
+        and not _is_mock_backend(backend)
+        and not _is_adb_backend(backend)
+    ):
+        cand_reader = getattr(backend, "read_file", None)
+        if callable(cand_reader):
+            fallback_reader = cand_reader
+
     results: list[HeartbeatReadResult] = []
     for path_str in matched_paths:
         read_res = read_workspace_heartbeat(
@@ -313,6 +448,19 @@ def read_all_workspace_heartbeats(
             file_reader=effective_reader,
             sleep_fn=sleep_fn,
         )
+        if not read_res.ok and not read_res.missing and fallback_reader is not None:
+            try:
+                with open(path_str, "rb"):
+                    pass
+            except OSError:
+                read_res = read_workspace_heartbeat(
+                    path_str,
+                    retries=retries,
+                    retry_delay_sec=retry_delay_sec,
+                    now=now,
+                    file_reader=fallback_reader,
+                    sleep_fn=sleep_fn,
+                )
         if not read_res.missing:
             results.append(read_res)
     return results
@@ -325,17 +473,18 @@ def check_heartbeat_freshness(
     now: Optional[float] = None,
 ) -> tuple[bool, Optional[float]]:
     """Validate ``now - ts <= timeout_sec`` and return ``(is_fresh, age_sec)``."""
-    if timeout_sec < 0:
-        raise ValueError("timeout_sec must be >= 0")
+    timeout_val = float(timeout_sec)
+    if not math.isfinite(timeout_val) or timeout_val < 0.0:
+        raise ValueError("timeout_sec must be finite and >= 0")
 
     current = time.time() if now is None else float(now)
     ts = float(payload.timestamp)
-    if ts <= 0.0:
+    if not math.isfinite(current) or not math.isfinite(ts) or ts <= 0.0:
         return False, None
 
     raw_age = current - ts
     age_sec = max(0.0, raw_age)
-    return raw_age <= float(timeout_sec), age_sec
+    return raw_age <= timeout_val, age_sec
 
 
 def validate_heartbeat_identity(
@@ -375,7 +524,12 @@ def validate_heartbeat_identity(
 
 
 def _heartbeat_sort_key(payload: HeartbeatPayload) -> tuple[float, float]:
-    return (float(payload.timestamp), float(payload.received_at or 0.0))
+    ts = float(payload.timestamp)
+    recv = float(payload.received_at or 0.0)
+    return (
+        ts if math.isfinite(ts) else float("-inf"),
+        recv if math.isfinite(recv) else float("-inf"),
+    )
 
 
 @dataclass
@@ -384,6 +538,7 @@ class _AccountHeartbeatBucket:
     latest_file: Optional[HeartbeatPayload] = None
     pending_events: deque[DetectionEvent] = field(default_factory=lambda: deque(maxlen=100))
     recent_events: deque[DetectionEvent] = field(default_factory=lambda: deque(maxlen=100))
+    last_seq: int = 0
 
     def latest(self) -> Optional[HeartbeatPayload]:
         if self.latest_http is None:
@@ -400,8 +555,21 @@ class _AccountHeartbeatBucket:
 class HeartbeatStore:
     """Thread-safe store tracking HTTP heartbeats, Workspace file heartbeats, and Lua error events."""
 
-    def __init__(self, accounts: Optional[Sequence[AccountProfile]] = None) -> None:
+    def __init__(
+        self,
+        accounts: Optional[Sequence[AccountProfile]] = None,
+        *,
+        max_buckets: int = 128,
+    ) -> None:
+        if isinstance(max_buckets, bool) or not isinstance(max_buckets, int) or max_buckets < 0:
+            raise ValueError(f"max_buckets must be a non-negative integer, got {max_buckets!r}")
         self._lock = threading.RLock()
+        self._max_buckets = max_buckets
+        self._touch_seq = 0
+        self._registered_accounts: set[str] = set()
+        self._enabled_accounts: set[str] = set()
+        self._account_workspaces: dict[str, Optional[str]] = {}
+        self._account_has_identity: dict[str, bool] = {}
         self._buckets: dict[str, _AccountHeartbeatBucket] = {}
         self._global_events: deque[DetectionEvent] = deque(maxlen=200)
         self._pkg_to_account: dict[str, str] = {}
@@ -410,22 +578,159 @@ class HeartbeatStore:
         if accounts:
             self.register_accounts(accounts)
 
+    def _evict_unregistered_if_needed(self, *, keep_key: Optional[str] = None) -> None:
+        while len(self._buckets) > self._max_buckets:
+            victim_key: Optional[str] = None
+            victim_seq: Optional[int] = None
+            for k, bucket in self._buckets.items():
+                if k == keep_key or k in self._registered_accounts:
+                    continue
+                if victim_seq is None or bucket.last_seq < victim_seq:
+                    victim_key = k
+                    victim_seq = bucket.last_seq
+            if victim_key is None:
+                break
+            del self._buckets[victim_key]
+
+    def _get_or_create_bucket(self, key: str) -> _AccountHeartbeatBucket:
+        self._touch_seq += 1
+        bucket = self._buckets.get(key)
+        if bucket is not None:
+            bucket.last_seq = self._touch_seq
+            return bucket
+        bucket = _AccountHeartbeatBucket(last_seq=self._touch_seq)
+        self._buckets[key] = bucket
+        self._evict_unregistered_if_needed(keep_key=key)
+        return bucket
+
+    def _should_claim_mapping(self, existing_owner: Optional[str], account: AccountProfile) -> bool:
+        if existing_owner is None or existing_owner == account.id:
+            return True
+        if account.enabled:
+            return True
+        return existing_owner not in self._enabled_accounts
+
     def register_account(self, account: AccountProfile) -> None:
         """Register an ``AccountProfile`` so package/userId/username map to its ``account.id``."""
         with self._lock:
-            self._buckets.setdefault(account.id, _AccountHeartbeatBucket())
-            if account.package_name:
+            self._registered_accounts.add(account.id)
+            if account.enabled:
+                self._enabled_accounts.add(account.id)
+            else:
+                self._enabled_accounts.discard(account.id)
+            ws_norm = (account.executor_workspace or "").strip() or None
+            self._account_workspaces[account.id] = ws_norm
+            self._account_has_identity[account.id] = bool(
+                (account.user_id is not None and account.user_id > 0)
+                or (account.username and account.username.strip())
+            )
+            self._get_or_create_bucket(account.id)
+            if account.package_name and self._should_claim_mapping(
+                self._pkg_to_account.get(account.package_name), account
+            ):
                 self._pkg_to_account[account.package_name] = account.id
             if account.user_id is not None and account.user_id > 0:
-                self._uid_to_account[int(account.user_id)] = account.id
+                uid = int(account.user_id)
+                if self._should_claim_mapping(self._uid_to_account.get(uid), account):
+                    self._uid_to_account[uid] = account.id
             if account.username and account.username.strip():
-                self._uname_to_account[account.username.strip().lower()] = account.id
+                uname = account.username.strip().lower()
+                if self._should_claim_mapping(self._uname_to_account.get(uname), account):
+                    self._uname_to_account[uname] = account.id
 
     def register_accounts(self, accounts: Sequence[AccountProfile]) -> None:
         """Register multiple ``AccountProfile`` instances."""
         with self._lock:
             for account in accounts:
                 self.register_account(account)
+
+    def bind_identity_to_account(
+        self,
+        account_id: str,
+        *,
+        user_id: Optional[int] = None,
+        username: Optional[str] = None,
+    ) -> bool:
+        """Bind a discovered ``user_id``/``username`` to a registered account and migrate its bucket."""
+        with self._lock:
+            if account_id not in self._registered_accounts:
+                return False
+            uid_int = int(user_id) if (user_id is not None and user_id > 0) else None
+            uname_clean = username.strip().lower() if (username and username.strip()) else None
+            if uid_int is None and uname_clean is None:
+                return False
+
+            if uid_int is not None:
+                cur_uid_owner = self._uid_to_account.get(uid_int)
+                if (
+                    cur_uid_owner is not None
+                    and cur_uid_owner != account_id
+                    and cur_uid_owner in self._enabled_accounts
+                ):
+                    return False
+            if uname_clean is not None:
+                cur_uname_owner = self._uname_to_account.get(uname_clean)
+                if (
+                    cur_uname_owner is not None
+                    and cur_uname_owner != account_id
+                    and cur_uname_owner in self._enabled_accounts
+                ):
+                    return False
+
+            migrate_keys: list[str] = []
+            if uid_int is not None:
+                self._uid_to_account[uid_int] = account_id
+                migrate_keys.append(f"user:{uid_int}")
+            if uname_clean is not None:
+                self._uname_to_account[uname_clean] = account_id
+                migrate_keys.append(f"username:{uname_clean}")
+            self._account_has_identity[account_id] = True
+
+            target = self._get_or_create_bucket(account_id)
+            for old_key in migrate_keys:
+                if old_key == account_id or old_key in self._registered_accounts:
+                    continue
+                old_bucket = self._buckets.pop(old_key, None)
+                if old_bucket is None:
+                    continue
+                if old_bucket.latest_http is not None:
+                    if not old_bucket.latest_http.account_id:
+                        old_bucket.latest_http.account_id = account_id
+                    if target.latest_http is None or _heartbeat_sort_key(
+                        old_bucket.latest_http
+                    ) >= _heartbeat_sort_key(target.latest_http):
+                        target.latest_http = old_bucket.latest_http
+                if old_bucket.latest_file is not None:
+                    if not old_bucket.latest_file.account_id:
+                        old_bucket.latest_file.account_id = account_id
+                    if target.latest_file is None or _heartbeat_sort_key(
+                        old_bucket.latest_file
+                    ) >= _heartbeat_sort_key(target.latest_file):
+                        target.latest_file = old_bucket.latest_file
+                for ev in old_bucket.pending_events:
+                    if not ev.account_id:
+                        ev.account_id = account_id
+                    target.pending_events.append(ev)
+                existing_recent = {id(e) for e in target.recent_events}
+                for ev in old_bucket.recent_events:
+                    if not ev.account_id:
+                        ev.account_id = account_id
+                    if id(ev) not in existing_recent:
+                        target.recent_events.append(ev)
+            return True
+
+    def get_unmatched_heartbeats(self) -> list[tuple[str, HeartbeatPayload]]:
+        """Return ``(bucket_key, latest_payload)`` for unregistered heartbeat buckets."""
+        with self._lock:
+            items: list[tuple[str, HeartbeatPayload]] = []
+            for key, bucket in self._buckets.items():
+                if key in self._registered_accounts:
+                    continue
+                latest = bucket.latest()
+                if latest is not None:
+                    items.append((key, latest))
+            items.sort(key=lambda pair: _heartbeat_sort_key(pair[1]), reverse=True)
+            return items
 
     def _resolve_key(
         self,
@@ -463,15 +768,19 @@ class HeartbeatStore:
         user_id: Optional[int] = None,
         username: Optional[str] = None,
     ) -> list[str]:
+        acc_clean = account_id.strip() if account_id else ""
+        pkg_clean = package_name.strip() if package_name else ""
+        uid_int = int(user_id) if user_id is not None and user_id > 0 else None
+        uname_clean = username.strip().lower() if username else ""
         keys: list[str] = []
         for candidate in (
-            account_id.strip() if account_id and account_id.strip() else None,
-            package_name.strip() if package_name and package_name.strip() else None,
-            self._pkg_to_account.get(package_name.strip()) if package_name and package_name.strip() else None,
-            self._uid_to_account.get(int(user_id)) if user_id is not None and user_id > 0 else None,
-            self._uname_to_account.get(username.strip().lower()) if username and username.strip() else None,
-            f"user:{int(user_id)}" if user_id is not None and user_id > 0 else None,
-            f"username:{username.strip().lower()}" if username and username.strip() else None,
+            acc_clean or None,
+            pkg_clean or None,
+            self._pkg_to_account.get(pkg_clean) if pkg_clean else None,
+            self._uid_to_account.get(uid_int) if uid_int is not None else None,
+            self._uname_to_account.get(uname_clean) if uname_clean else None,
+            f"user:{uid_int}" if uid_int is not None else None,
+            f"username:{uname_clean}" if uname_clean else None,
         ):
             if candidate and candidate not in keys:
                 keys.append(candidate)
@@ -489,10 +798,10 @@ class HeartbeatStore:
                 user_id=payload.user_id,
                 username=payload.username,
             )
-            if not payload.account_id and key in self._buckets:
+            if not payload.account_id and key in self._registered_accounts:
                 payload.account_id = key
 
-            bucket = self._buckets.setdefault(key, _AccountHeartbeatBucket())
+            bucket = self._get_or_create_bucket(key)
             src = (payload.source or "").lower()
             if "file" in src:
                 bucket.latest_file = payload
@@ -500,7 +809,12 @@ class HeartbeatStore:
                 bucket.latest_http = payload
             return key
 
-    def record_event(self, event: DetectionEvent) -> str:
+    def record_event(
+        self,
+        event: DetectionEvent,
+        *,
+        enqueue_pending: bool = True,
+    ) -> str:
         """Record an immediate Lua or watchdog ``DetectionEvent``."""
         with self._lock:
             if event.timestamp <= 0.0:
@@ -517,11 +831,12 @@ class HeartbeatStore:
                 user_id=uid_int,
                 username=uname_str,
             )
-            if not event.account_id and key in self._buckets:
+            if not event.account_id and key in self._registered_accounts:
                 event.account_id = key
 
-            bucket = self._buckets.setdefault(key, _AccountHeartbeatBucket())
-            bucket.pending_events.append(event)
+            bucket = self._get_or_create_bucket(key)
+            if enqueue_pending:
+                bucket.pending_events.append(event)
             bucket.recent_events.append(event)
             self._global_events.append(event)
             return key
@@ -564,8 +879,9 @@ class HeartbeatStore:
                     candidates.append(hb)
             if not candidates:
                 return None
-            candidates.sort(key=_heartbeat_sort_key, reverse=True)
-            return candidates[0]
+            if len(candidates) == 1:
+                return candidates[0]
+            return max(candidates, key=_heartbeat_sort_key)
 
     def get_http_heartbeat(
         self,
@@ -589,8 +905,9 @@ class HeartbeatStore:
             ]
             if not candidates:
                 return None
-            candidates.sort(key=_heartbeat_sort_key, reverse=True)
-            return candidates[0]
+            if len(candidates) == 1:
+                return candidates[0]
+            return max(candidates, key=_heartbeat_sort_key)
 
     def get_file_heartbeat(
         self,
@@ -614,8 +931,9 @@ class HeartbeatStore:
             ]
             if not candidates:
                 return None
-            candidates.sort(key=_heartbeat_sort_key, reverse=True)
-            return candidates[0]
+            if len(candidates) == 1:
+                return candidates[0]
+            return max(candidates, key=_heartbeat_sort_key)
 
     def pop_pending_events(
         self,
@@ -698,35 +1016,101 @@ class HeartbeatStore:
         file_read_error: Optional[str] = None
 
         if poll_workspace and account.executor_workspace:
-            read_res = read_workspace_heartbeat(
+            read_results = read_all_workspace_heartbeats(
                 account.executor_workspace,
                 now=current,
                 file_reader=file_reader,
             )
-            if read_res.ok and read_res.payload is not None:
-                with self._lock:
-                    mapped_uid_acc = (
-                        self._uid_to_account.get(int(read_res.payload.user_id))
-                        if read_res.payload.user_id is not None and read_res.payload.user_id > 0
-                        else None
-                    )
-                    mapped_uname_acc = (
-                        self._uname_to_account.get(read_res.payload.username.strip().lower())
-                        if read_res.payload.username and read_res.payload.username.strip()
-                        else None
-                    )
+            valid_payloads: list[HeartbeatPayload] = []
+            for read_res in read_results:
+                if read_res.ok and read_res.payload is not None:
+                    valid_payloads.append(read_res.payload)
+                elif read_res.malformed and file_read_error is None:
+                    file_read_error = read_res.error
+
+            valid_payloads.sort(key=_heartbeat_sort_key)
+            ws_norm = account.executor_workspace.strip()
+            acc_uname_lower = (account.username or "").strip().lower()
+            is_scoped = _is_scoped_workspace_path(ws_norm, account.package_name)
+            with self._lock:
+                sole_registered = (
+                    len(self._registered_accounts) == 0
+                    or self._registered_accounts == {account.id}
+                )
+                other_unbound_sharing = any(
+                    aid != account.id
+                    and aid in self._enabled_accounts
+                    and not self._account_has_identity.get(aid, False)
+                    and self._account_workspaces.get(aid) in (ws_norm, None)
+                    for aid in self._registered_accounts
+                )
+                uid_map_snapshot = dict(self._uid_to_account)
+                uname_map_snapshot = dict(self._uname_to_account)
+                pkg_map_snapshot = dict(self._pkg_to_account)
+            safe_single_claim = sole_registered or is_scoped or not other_unbound_sharing
+
+            for candidate in valid_payloads:
+                cand_acc_id = (candidate.account_id or "").strip() or None
+                cand_pkg = (candidate.package_name or "").strip() or None
+                cand_uid = (
+                    int(candidate.user_id)
+                    if candidate.user_id is not None and candidate.user_id > 0
+                    else None
+                )
+                cand_uname = (
+                    candidate.username.strip().lower()
+                    if candidate.username and candidate.username.strip()
+                    else None
+                )
+                mapped_pkg_acc = pkg_map_snapshot.get(cand_pkg) if cand_pkg else None
+                mapped_uid_acc = uid_map_snapshot.get(cand_uid) if cand_uid is not None else None
+                mapped_uname_acc = uname_map_snapshot.get(cand_uname) if cand_uname else None
+
                 belongs_to_other = (
-                    (mapped_uid_acc is not None and mapped_uid_acc != account.id)
+                    (cand_acc_id is not None and cand_acc_id != account.id)
+                    or (mapped_pkg_acc is not None and mapped_pkg_acc != account.id)
+                    or (cand_pkg is not None and cand_pkg != account.package_name)
+                    or (mapped_uid_acc is not None and mapped_uid_acc != account.id)
                     or (mapped_uname_acc is not None and mapped_uname_acc != account.id)
                 )
-                if not belongs_to_other:
-                    if not read_res.payload.account_id:
-                        read_res.payload.account_id = account.id
-                    if not read_res.payload.package_name:
-                        read_res.payload.package_name = account.package_name
-                self.record_heartbeat(read_res.payload)
-            elif read_res.malformed:
-                file_read_error = read_res.error
+                matches_self = (
+                    cand_acc_id == account.id
+                    or (cand_pkg is not None and cand_pkg == account.package_name)
+                    or (mapped_uid_acc == account.id)
+                    or (mapped_uname_acc == account.id)
+                    or (
+                        account.user_id is not None
+                        and account.user_id > 0
+                        and cand_uid == int(account.user_id)
+                    )
+                    or (bool(acc_uname_lower) and cand_uname == acc_uname_lower)
+                )
+                has_no_user_identity = cand_uid is None and cand_uname is None
+                if not belongs_to_other and (
+                    matches_self
+                    or (safe_single_claim and (has_no_user_identity or len(valid_payloads) == 1))
+                ):
+                    if not candidate.account_id:
+                        candidate.account_id = account.id
+                    if not candidate.package_name:
+                        candidate.package_name = account.package_name
+
+                existing_file_hb = self.get_file_heartbeat(
+                    candidate.account_id,
+                    package_name=candidate.package_name,
+                    user_id=candidate.user_id,
+                    username=candidate.username,
+                )
+                if (
+                    existing_file_hb is not None
+                    and math.isfinite(existing_file_hb.timestamp)
+                    and math.isfinite(candidate.timestamp)
+                    and existing_file_hb.timestamp > 0.0
+                    and candidate.timestamp > 0.0
+                    and candidate.timestamp < existing_file_hb.timestamp
+                ):
+                    continue
+                self.record_heartbeat(candidate)
 
         payload = self.get_latest_heartbeat(
             account.id,

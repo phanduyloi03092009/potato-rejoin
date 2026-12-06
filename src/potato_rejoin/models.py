@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
+import math
 from typing import Any, Mapping, Optional, TypeVar, Union
 
 CONFIG_SCHEMA_VERSION: int = 1
@@ -210,21 +211,32 @@ def _pick_key(data: Mapping[str, Any], *keys: str) -> Any:
 
 
 def _coerce_optional_int(value: Any) -> Optional[int]:
-    """Convert non-unset, non-None numeric values to int while preserving 0 vs None."""
+    """Convert non-unset, non-None finite numeric values to int while preserving 0 vs None."""
     if value is UNSET or value is None:
         return None
     if isinstance(value, bool):
         raise ValueError(f"Expected int, got bool ({value!r})")
-    return int(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Expected finite int, got {value!r}")
+    try:
+        return int(value)
+    except OverflowError:
+        raise ValueError(f"Expected finite int, got {value!r}") from None
 
 
 def _coerce_optional_float(value: Any) -> Optional[float]:
-    """Convert non-unset, non-None numeric values to float while preserving 0.0 vs None."""
+    """Convert non-unset, non-None finite numeric values to float while preserving 0.0 vs None."""
     if value is UNSET or value is None:
         return None
     if isinstance(value, bool):
         raise ValueError(f"Expected float, got bool ({value!r})")
-    return float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError(f"Expected finite float, got {value!r}") from None
+    if not math.isfinite(result):
+        raise ValueError(f"Expected finite float, got {value!r}")
+    return result
 
 
 def _coerce_optional_str(value: Any) -> Optional[str]:
@@ -261,7 +273,8 @@ class HeartbeatPayload:
     ) -> HeartbeatPayload:
         """Build a ``HeartbeatPayload`` from snake_case or camelCase JSON payloads."""
         raw_ts = _pick_key(data, "timestamp", "ts")
-        ts = 0.0 if raw_ts is UNSET or raw_ts is None else float(raw_ts)
+        ts_val = _coerce_optional_float(raw_ts)
+        ts = 0.0 if ts_val is None else ts_val
         raw_account = _pick_key(data, "account_id", "accountId")
         raw_package = _pick_key(data, "package_name", "packageName", "packageHint")
         raw_username = _pick_key(data, "username", "playerName")
@@ -272,6 +285,14 @@ class HeartbeatPayload:
         raw_error_code = _pick_key(data, "error_code", "errorCode")
         raw_error_msg = _pick_key(data, "error_message", "errorMessage", "message")
         raw_source = _pick_key(data, "source")
+
+        src_lower = (source or "").lower()
+        preserve_transport = "file" in src_lower or src_lower == "http"
+        resolved_source = (
+            source
+            if (preserve_transport or raw_source in (UNSET, None))
+            else str(raw_source)
+        )
 
         return cls(
             timestamp=ts,
@@ -284,7 +305,7 @@ class HeartbeatPayload:
             fps=_coerce_optional_float(raw_fps),
             error_code=_coerce_optional_int(raw_error_code),
             error_message=_coerce_optional_str(raw_error_msg),
-            source=str(raw_source) if raw_source not in (UNSET, None) else source,
+            source=resolved_source,
             received_at=received_at,
         )
 

@@ -3,37 +3,43 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import re
 import time
 from typing import Optional
 
-_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
-_COMPONENT_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/([A-Za-z0-9_.$]+)")
-_DOTTED_PKG_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\b")
+from .launcher import _PACKAGE_NAME_RE
+
+_PKG_PATTERN = r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+"
+_COMPONENT_RE = re.compile(rf"({_PKG_PATTERN})/([A-Za-z0-9_.$]+)")
+_DOTTED_PKG_RE = re.compile(rf"\b({_PKG_PATTERN})\b")
 
 _MEMINFO_PID_RE = re.compile(r"MEMINFO in pid\s+(\d+)", re.IGNORECASE)
 _TOTAL_PSS_RE = re.compile(r"TOTAL\s+PSS:\s*([\d,]+)", re.IGNORECASE)
 _TOTAL_RSS_RE = re.compile(r"TOTAL\s+RSS:\s*([\d,]+)", re.IGNORECASE)
 _TOTAL_SWAP_PSS_RE = re.compile(r"TOTAL\s+SWAP\s+PSS:\s*([\d,]+)", re.IGNORECASE)
-_TOTAL_ROW_RE = re.compile(r"^\s*TOTAL\s+([\d,\s]+)$", re.IGNORECASE)
+_TOTAL_ROW_RE = re.compile(r"^\s*TOTAL:?\s+([\d,\s]+)$", re.IGNORECASE)
+_TOTAL_COLON_RE = re.compile(r"^\s*TOTAL:\s*([\d,]+)\b", re.IGNORECASE)
 
 _LMKD_RE = re.compile(
     r"(?:lmkd|lowmemorykiller)\b.*?\bKill(?:ing)?\s+'([^']+)'\s*\((\d+)\)",
     re.IGNORECASE,
 )
 _AM_DIED_RE = re.compile(
-    r"ActivityManager\b.*?\bProcess\s+([A-Za-z0-9_.]+)\s*\(pid\s+(\d+)\)\s+has\s+died",
+    rf"ActivityManager\b.*?\bProcess\s+({_PKG_PATTERN}(?::[A-Za-z0-9_.$]+)?)\s*\(pid\s+(\d+)\)\s+has\s+died",
     re.IGNORECASE,
 )
 _AM_DIED_LOOSE_RE = re.compile(
-    r"\bProcess\s+([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\b.*?\bhas\s+died\b",
+    rf"\bProcess\s+({_PKG_PATTERN}(?::[A-Za-z0-9_.$]+)?)(?![A-Za-z0-9_.:$]).*?\bhas\s+died\b",
     re.IGNORECASE,
 )
 _FATAL_PROCESS_RE = re.compile(
-    r"Process:\s*([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?:,\s*PID:\s*(\d+))?",
+    rf"Process:\s*({_PKG_PATTERN}(?::[A-Za-z0-9_.$]+)?)(?:,\s*PID:\s*(\d+))?",
     re.IGNORECASE,
 )
-_TOMBSTONE_PKG_RE = re.compile(r">>>\s*([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\s*<<<")
+_TOMBSTONE_PKG_RE = re.compile(rf">>>\s*({_PKG_PATTERN}(?::[A-Za-z0-9_.$]+)?)\s*<<<")
+_TOMBSTONE_PID_RE = re.compile(r"\bpid:\s*(\d+)\b", re.IGNORECASE)
+_NATIVE_SIGNAL_RE = re.compile(r"\b(SIGSEGV|SIGABRT|SIGBUS|SIGILL)\b")
 _FLOG_DISCONNECT_RE = re.compile(
     r"(?:Disconnect reason received|Sending disconnect with reason)\s*:\s*(-?\d+)",
     re.IGNORECASE,
@@ -42,7 +48,50 @@ _FLOG_LOST_CONN_RE = re.compile(
     r"Lost connection with reason\s*:\s*(.+)",
     re.IGNORECASE,
 )
-_LOGCAT_PID_RE = re.compile(r"^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\b")
+_LOGCAT_PID_RE = re.compile(
+    r"^(?:\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\b|\S+\s+\S+\s+[VDIWEFA]/[^(:]+\(\s*(\d+)\):)"
+)
+_SIBLING_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*[:=]")
+_NON_PKG_SUFFIXES: tuple[str, ...] = (
+    ".so",
+    ".cpp",
+    ".cc",
+    ".c",
+    ".h",
+    ".hpp",
+    ".java",
+    ".kt",
+    ".lua",
+    ".luau",
+    ".py",
+    ".js",
+    ".json",
+    ".xml",
+    ".txt",
+    ".log",
+    ".apk",
+    ".dex",
+    ".jar",
+    ".oat",
+    ".vdex",
+    ".com",
+    ".net",
+    ".org",
+    ".io",
+    ".gov",
+    ".edu",
+    ".gg",
+    ".co",
+    ".rbx",
+    ".rbxl",
+    ".rbxm",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".mp4",
+    ".ogg",
+    ".wav",
+)
 
 
 @dataclass(slots=True)
@@ -129,6 +178,8 @@ def parse_proc_stat(
         pid = int(pid_str)
     except ValueError as exc:
         raise ValueError(f"Invalid PID in /proc/<pid>/stat: {pid_str!r}") from exc
+    if pid <= 0:
+        raise ValueError(f"Invalid PID in /proc/<pid>/stat: {pid_str!r}")
 
     comm = text[lparen + 1 : rparen]
     after = text[rparen + 1 :].split()
@@ -169,7 +220,7 @@ def compute_cpu_percent(
 
     May exceed 100.0 on multi-core devices when multiple threads execute in parallel.
     """
-    if clk_tck <= 0:
+    if isinstance(clk_tck, bool) or clk_tck <= 0:
         raise ValueError(f"clk_tck must be positive, got {clk_tck}")
 
     dt = (
@@ -177,10 +228,16 @@ def compute_cpu_percent(
         if elapsed_sec is not None
         else float(sample2.captured_at - sample1.captured_at)
     )
-    if dt <= 0.0:
+    if not math.isfinite(dt) or dt <= 0.0:
         raise ValueError(f"Elapsed time between stat samples must be > 0, got {dt}")
 
     if sample1.pid != sample2.pid:
+        return 0.0
+    if (
+        sample1.starttime is not None
+        and sample2.starttime is not None
+        and sample1.starttime != sample2.starttime
+    ):
         return 0.0
 
     delta_ticks = (sample2.utime + sample2.stime) - (sample1.utime + sample1.stime)
@@ -201,22 +258,45 @@ def parse_resumed_activity(dumpsys_output: str, package_name: str) -> ResumedAct
 
     lines = dumpsys_output.splitlines()
     in_resumed_block = False
+    block_indent: Optional[int] = None
 
     for raw_line in lines:
         stripped = raw_line.strip()
         lower = stripped.lower()
+        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
 
+        is_stale_resumed = "lastresumedactivity" in lower or "prevresumedactivity" in lower
         is_resumed_header = (
-            "resumedactivity" in lower
-            or "topresumedactivity" in lower
-            or "mresumedactivity" in lower
-            or "mfocusedapp" in lower
+            not is_stale_resumed
+            and (
+                "resumedactivity" in lower
+                or "mfocusedapp" in lower
+                or "resumed activities in task display areas" in lower
+                or lower.startswith("* resumed:")
+                or lower.startswith("resumed:")
+            )
         )
         if is_resumed_header:
-            in_resumed_block = stripped.endswith(":")
-        elif in_resumed_block:
-            if not stripped or (raw_line == raw_line.lstrip() and ":" in stripped):
+            if stripped.endswith(":"):
+                in_resumed_block = True
+                block_indent = indent
+            else:
                 in_resumed_block = False
+                block_indent = None
+        elif in_resumed_block:
+            if (
+                not stripped
+                or stripped == "--"
+                or lower == "null"
+                or is_stale_resumed
+                or (block_indent is not None and indent <= block_indent)
+                or (
+                    _SIBLING_KEY_RE.match(stripped) is not None
+                    and not lower.startswith(("resumed:", "activityrecord", "taskdisplayarea", "display"))
+                )
+            ):
+                in_resumed_block = False
+                block_indent = None
 
         if not (is_resumed_header or in_resumed_block):
             continue
@@ -260,25 +340,35 @@ def parse_meminfo_kb(dumpsys_meminfo_output: str) -> MemInfoSample:
     swap_pss = _parse_kb_token(swap_match.group(1)) if swap_match else None
 
     if total_pss is None or total_rss is None:
+        table_has_rss: Optional[bool] = None
         for line in dumpsys_meminfo_output.splitlines():
+            lower_line = line.lower()
+            if "pss" in lower_line and "private" in lower_line:
+                table_has_rss = "rss" in lower_line
+                continue
             row_match = _TOTAL_ROW_RE.match(line)
-            if not row_match:
-                continue
-            nums = [
-                _parse_kb_token(tok)
-                for tok in row_match.group(1).split()
-                if tok.replace(",", "").isdigit()
-            ]
-            if not nums:
-                continue
+            if row_match:
+                nums = []
+                for tok in row_match.group(1).split():
+                    cleaned_tok = tok.replace(",", "")
+                    if cleaned_tok.isascii() and cleaned_tok.isdigit():
+                        nums.append(int(cleaned_tok))
+                if not nums:
+                    continue
+                if total_pss is None:
+                    total_pss = nums[0]
+                if swap_pss is None and len(nums) >= 4:
+                    swap_pss = nums[3]
+                if total_rss is None and len(nums) >= 5:
+                    # Android 10+ 5/8-col table has Rss Total at index 4;
+                    # Android 7-9 7-col table has Heap Size at index 4 (no Rss column).
+                    if table_has_rss is True or (table_has_rss is None and len(nums) != 7):
+                        total_rss = nums[4]
+                break
             if total_pss is None:
-                total_pss = nums[0]
-            if swap_pss is None and len(nums) >= 4:
-                swap_pss = nums[3]
-            if total_rss is None and len(nums) >= 5:
-                # Standard table: Pss Total | Private Dirty | Private Clean | SwapPss Dirty | Rss Total
-                total_rss = nums[4]
-            break
+                colon_match = _TOTAL_COLON_RE.match(line)
+                if colon_match:
+                    total_pss = _parse_kb_token(colon_match.group(1))
 
     return MemInfoSample(
         total_pss_kb=total_pss,
@@ -302,6 +392,7 @@ def parse_meminfo_percent(meminfo_text: str) -> Optional[float]:
         return None
 
     values_kb: dict[str, float] = {}
+    malformed: set[str] = set()
     tracked = {"MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"}
 
     for raw_line in meminfo_text.splitlines():
@@ -316,10 +407,14 @@ def parse_meminfo_percent(meminfo_text: str) -> Optional[float]:
             continue
         val_match = _PROC_MEMINFO_VAL_RE.match(rest)
         if not val_match:
-            return None
+            malformed.add(key)
+            values_kb.pop(key, None)
+            continue
         amount = int(val_match.group(1))
         if amount < 0:
-            return None
+            malformed.add(key)
+            values_kb.pop(key, None)
+            continue
         unit = (val_match.group(2) or "kb").lower()
         if unit == "kb":
             kb = float(amount)
@@ -330,16 +425,25 @@ def parse_meminfo_percent(meminfo_text: str) -> Optional[float]:
         elif unit == "gb":
             kb = float(amount) * 1024.0 * 1024.0
         else:
-            return None
+            malformed.add(key)
+            values_kb.pop(key, None)
+            continue
+        malformed.discard(key)
         values_kb[key] = kb
 
     mem_total = values_kb.get("MemTotal")
-    if mem_total is None or mem_total <= 0.0:
+    if "MemTotal" in malformed or mem_total is None or mem_total <= 0.0:
         return None
 
     if "MemAvailable" in values_kb:
         available = values_kb["MemAvailable"]
-    elif "MemFree" in values_kb:
+    elif "MemAvailable" in malformed:
+        return None
+    elif (
+        "MemFree" in values_kb
+        and "Buffers" not in malformed
+        and "Cached" not in malformed
+    ):
         available = (
             values_kb["MemFree"]
             + values_kb.get("Buffers", 0.0)
@@ -356,15 +460,21 @@ def parse_meminfo_percent(meminfo_text: str) -> Optional[float]:
     return round(used_pct, 2)
 
 
-def _extract_package_candidates(text: str) -> list[str]:
+def _extract_package_candidates(text: str, *, include_system: bool = False) -> list[str]:
     candidates: list[str] = []
     for match in _COMPONENT_RE.finditer(text):
-        candidates.append(match.group(1))
+        pkg = match.group(1)
+        if not pkg.lower().endswith(_NON_PKG_SUFFIXES) and pkg not in candidates:
+            candidates.append(pkg)
     for match in _DOTTED_PKG_RE.finditer(text):
         tok = match.group(1)
-        if tok.endswith(".so"):
+        if tok.lower().endswith(_NON_PKG_SUFFIXES):
             continue
-        if tok.startswith("android.") or tok.startswith("java.") or tok.startswith("com.android."):
+        if not include_system and (
+            tok.startswith("android.")
+            or tok.startswith("java.")
+            or tok.startswith("com.android.")
+        ):
             continue
         if tok not in candidates:
             candidates.append(tok)
@@ -373,7 +483,10 @@ def _extract_package_candidates(text: str) -> list[str]:
 
 def _extract_logcat_pid(line: str) -> Optional[int]:
     m = _LOGCAT_PID_RE.match(line.strip())
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    raw_pid = m.group(1) or m.group(2)
+    return int(raw_pid) if raw_pid else None
 
 
 def parse_logcat_events(
@@ -391,6 +504,7 @@ def parse_logcat_events(
     sigsegv_pkg: Optional[str] = None
     sigsegv_pid: Optional[int] = None
     sigsegv_first_line: str = ""
+    sigsegv_signal: str = "SIGSEGV"
 
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -414,10 +528,12 @@ def parse_logcat_events(
                 )
             continue
 
-        # 2. ActivityManager process died
+        # 2. ActivityManager process died (ignore :subprocess deaths such as :sandboxed_process0)
         am_m = _AM_DIED_RE.search(stripped)
         if am_m:
             pkg = am_m.group(1)
+            if ":" in pkg:
+                continue
             pid = int(am_m.group(2))
             if target is None or pkg == target:
                 events.append(
@@ -434,6 +550,8 @@ def parse_logcat_events(
         am_loose_m = _AM_DIED_LOOSE_RE.search(stripped)
         if am_loose_m and "activitymanager" in stripped.lower():
             pkg = am_loose_m.group(1)
+            if ":" in pkg:
+                continue
             if target is None or pkg == target:
                 events.append(
                     LogEvent(
@@ -446,12 +564,12 @@ def parse_logcat_events(
                 )
             continue
 
-        # 3. WindowManager WIN DEATH
+        # 3. WindowManager WIN DEATH (preserve com.android.* attribution so system windows aren't broadcast)
         if "WIN DEATH" in stripped:
             comp_m = _COMPONENT_RE.search(stripped)
             found_pkg = comp_m.group(1) if comp_m else None
             if found_pkg is None:
-                cands = _extract_package_candidates(stripped)
+                cands = _extract_package_candidates(stripped, include_system=True)
                 found_pkg = cands[0] if cands else None
             if target is None or found_pkg is None or found_pkg == target:
                 events.append(
@@ -465,43 +583,75 @@ def parse_logcat_events(
                 )
             continue
 
-        # 4. SIGSEGV in libroblox.so (single-line or multi-line tombstone block)
-        if "SIGSEGV" in stripped:
+        # 4. Native crash signals (SIGSEGV/SIGABRT/SIGBUS/SIGILL) in libroblox.so
+        sig_m = _NATIVE_SIGNAL_RE.search(stripped)
+        if sig_m:
+            sig_name = sig_m.group(1)
             tomb_m = _TOMBSTONE_PKG_RE.search(stripped)
-            cands = [tomb_m.group(1)] if tomb_m else _extract_package_candidates(stripped)
-            found_pkg = cands[0] if cands else None
+            if tomb_m:
+                found_pkg = tomb_m.group(1)
+            elif "build fingerprint:" in stripped.lower():
+                found_pkg = None
+            else:
+                cands = _extract_package_candidates(stripped)
+                found_pkg = cands[0] if cands else None
+            tomb_pid_m = _TOMBSTONE_PID_RE.search(stripped)
+            line_pid = int(tomb_pid_m.group(1)) if tomb_pid_m else _extract_logcat_pid(stripped)
             if "libroblox.so" in stripped:
-                if target is None or found_pkg is None or found_pkg == target:
+                if (found_pkg is None or ":" not in found_pkg) and (
+                    target is None or found_pkg is None or found_pkg == target
+                ):
                     events.append(
                         LogEvent(
                             kind="native_crash",
                             error_code=None,
                             raw_line=stripped,
                             package_name=found_pkg or target,
-                            pid=_extract_logcat_pid(stripped),
-                            detail="SIGSEGV libroblox.so",
+                            pid=line_pid,
+                            detail=f"{sig_name} libroblox.so",
                         )
                     )
                 sigsegv_window_start = None
+                sigsegv_pkg = None
+                sigsegv_pid = None
+            elif (
+                sigsegv_window_start is not None
+                and idx - sigsegv_window_start <= 50
+                and sig_name == sigsegv_signal
+            ):
+                # DEBUG repeats the signal line inside the same tombstone; keep prior pkg/pid.
+                if tomb_m:
+                    sigsegv_pkg = tomb_m.group(1)
+                elif sigsegv_pkg is None and found_pkg is not None:
+                    sigsegv_pkg = found_pkg
+                if tomb_pid_m:
+                    sigsegv_pid = int(tomb_pid_m.group(1))
+                elif sigsegv_pid is None and line_pid is not None:
+                    sigsegv_pid = line_pid
             else:
                 sigsegv_window_start = idx
                 sigsegv_pkg = found_pkg
-                sigsegv_pid = _extract_logcat_pid(stripped)
+                sigsegv_pid = line_pid
                 sigsegv_first_line = stripped
+                sigsegv_signal = sig_name
             continue
 
         if sigsegv_window_start is not None:
-            if idx - sigsegv_window_start <= 25:
-                if sigsegv_pkg is None:
-                    tomb_m = _TOMBSTONE_PKG_RE.search(stripped)
-                    if tomb_m:
-                        sigsegv_pkg = tomb_m.group(1)
-                    else:
-                        cands = _extract_package_candidates(stripped)
-                        if cands:
-                            sigsegv_pkg = cands[0]
+            if idx - sigsegv_window_start <= 50:
+                tomb_m = _TOMBSTONE_PKG_RE.search(stripped)
+                if tomb_m:
+                    sigsegv_pkg = tomb_m.group(1)
+                elif sigsegv_pkg is None and "build fingerprint:" not in stripped.lower():
+                    cands = _extract_package_candidates(stripped)
+                    if cands:
+                        sigsegv_pkg = cands[0]
+                tomb_pid_m = _TOMBSTONE_PID_RE.search(stripped)
+                if tomb_pid_m:
+                    sigsegv_pid = int(tomb_pid_m.group(1))
                 if "libroblox.so" in stripped:
-                    if target is None or sigsegv_pkg is None or sigsegv_pkg == target:
+                    if (sigsegv_pkg is None or ":" not in sigsegv_pkg) and (
+                        target is None or sigsegv_pkg is None or sigsegv_pkg == target
+                    ):
                         events.append(
                             LogEvent(
                                 kind="native_crash",
@@ -509,25 +659,46 @@ def parse_logcat_events(
                                 raw_line=f"{sigsegv_first_line} | {stripped}",
                                 package_name=sigsegv_pkg or target,
                                 pid=sigsegv_pid,
-                                detail="SIGSEGV libroblox.so",
+                                detail=f"{sigsegv_signal} libroblox.so",
                             )
                         )
                     sigsegv_window_start = None
+                    sigsegv_pkg = None
+                    sigsegv_pid = None
                     continue
             else:
                 sigsegv_window_start = None
+                sigsegv_pkg = None
+                sigsegv_pid = None
 
-        # 5. Java/Kotlin FATAL EXCEPTION
+        # 5. Java/Kotlin FATAL EXCEPTION (wider lookahead for interleaved multi-clone logs)
         if "FATAL EXCEPTION" in stripped:
+            header_pid = _extract_logcat_pid(stripped)
             found_pkg = None
-            found_pid = _extract_logcat_pid(stripped)
-            for lookahead in lines[idx + 1 : idx + 4]:
+            found_pid = header_pid
+            fallback_match: Optional[tuple[str, Optional[int]]] = None
+            for lookahead in lines[idx + 1 : idx + 11]:
                 proc_m = _FATAL_PROCESS_RE.search(lookahead)
-                if proc_m:
-                    found_pkg = proc_m.group(1)
-                    if proc_m.group(2):
-                        found_pid = int(proc_m.group(2))
+                if not proc_m:
+                    continue
+                cand_pkg = proc_m.group(1)
+                cand_pid = int(proc_m.group(2)) if proc_m.group(2) else _extract_logcat_pid(lookahead)
+                if fallback_match is None:
+                    fallback_match = (cand_pkg, cand_pid)
+                la_pid = _extract_logcat_pid(lookahead)
+                if (header_pid is not None and (cand_pid == header_pid or la_pid == header_pid)) or (
+                    "androidruntime" in lookahead.lower()
+                ):
+                    found_pkg = cand_pkg
+                    if cand_pid is not None:
+                        found_pid = cand_pid
                     break
+            if found_pkg is None and fallback_match is not None:
+                found_pkg, fb_pid = fallback_match
+                if fb_pid is not None:
+                    found_pid = fb_pid
+            if found_pkg is not None and ":" in found_pkg:
+                continue
             if target is None or found_pkg is None or found_pkg == target:
                 events.append(
                     LogEvent(
@@ -540,40 +711,39 @@ def parse_logcat_events(
                 )
             continue
 
-        # 6. Roblox FLog::Network disconnect codes
-        if "FLog::Network" in stripped or "Disconnect reason received" in stripped or "Sending disconnect with reason" in stripped:
+        # 6. Roblox FLog::Network disconnect codes (attribute via ev.pid, never loose domain tokens)
+        if (
+            "FLog::Network" in stripped
+            or "Disconnect reason received" in stripped
+            or "Sending disconnect with reason" in stripped
+            or "lost connection with reason" in stripped.lower()
+        ):
             disc_m = _FLOG_DISCONNECT_RE.search(stripped)
             if disc_m:
                 code = int(disc_m.group(1))
-                cands = _extract_package_candidates(stripped)
-                found_pkg = cands[0] if cands else None
-                if target is None or found_pkg is None or found_pkg == target:
-                    events.append(
-                        LogEvent(
-                            kind="network_disconnect",
-                            error_code=code,
-                            raw_line=stripped,
-                            package_name=found_pkg or target,
-                            pid=_extract_logcat_pid(stripped),
-                        )
+                events.append(
+                    LogEvent(
+                        kind="network_disconnect",
+                        error_code=code,
+                        raw_line=stripped,
+                        package_name=target,
+                        pid=_extract_logcat_pid(stripped),
                     )
+                )
                 continue
 
             lost_m = _FLOG_LOST_CONN_RE.search(stripped)
             if lost_m:
-                cands = _extract_package_candidates(stripped)
-                found_pkg = cands[0] if cands else None
-                if target is None or found_pkg is None or found_pkg == target:
-                    events.append(
-                        LogEvent(
-                            kind="network_disconnect",
-                            error_code=None,
-                            raw_line=stripped,
-                            package_name=found_pkg or target,
-                            pid=_extract_logcat_pid(stripped),
-                            detail=lost_m.group(1).strip(),
-                        )
+                events.append(
+                    LogEvent(
+                        kind="network_disconnect",
+                        error_code=None,
+                        raw_line=stripped,
+                        package_name=target,
+                        pid=_extract_logcat_pid(stripped),
+                        detail=lost_m.group(1).strip(),
                     )
+                )
 
     return events
 
@@ -588,10 +758,9 @@ def parse_pm_packages(pm_output: str) -> list[str]:
 
     for raw_line in pm_output.splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or not line.startswith("package:"):
             continue
-        if line.startswith("package:"):
-            line = line[len("package:") :].strip()
+        line = line[len("package:") :].strip()
         # Handle `pm list packages -f`: `/path/to/base.apk=com.roblox.client`
         if "=" in line:
             line = line.rsplit("=", 1)[-1].strip()
@@ -605,15 +774,21 @@ def parse_pm_packages(pm_output: str) -> list[str]:
 
 
 _QUERY_ACTIVITY_COMPONENT_RE = re.compile(
-    r"^([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/(\.?[A-Za-z0-9_.$]+)$"
+    rf"^({_PKG_PATTERN})/(\.?[A-Za-z0-9_.$]+)$"
 )
 _QUERY_COMPONENT_INFO_RE = re.compile(
-    r"ComponentInfo\{([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/(\.?[A-Za-z0-9_.$]+)\}"
+    rf"ComponentInfo\{{({_PKG_PATTERN})/(\.?[A-Za-z0-9_.$]+)\}}"
 )
 _QUERY_PACKAGE_NAME_LINE_RE = re.compile(
-    r"^packageName=([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)$"
+    rf"^packageName=({_PKG_PATTERN})$"
 )
 _IGNORED_ACTIVITY_SUFFIXES = (".apk", ".so", ".dex", ".jar", ".oat", ".vdex")
+
+
+def _looks_like_activity_name(act: str) -> bool:
+    if not act or act.lower().endswith(_IGNORED_ACTIVITY_SUFFIXES):
+        return False
+    return "." in act or act[0].isupper()
 
 
 def parse_query_activities_packages(raw_output: str) -> list[str]:
@@ -637,7 +812,7 @@ def parse_query_activities_packages(raw_output: str) -> list[str]:
         comp_info = _QUERY_COMPONENT_INFO_RE.search(line)
         if comp_info:
             pkg, act = comp_info.group(1), comp_info.group(2)
-            if not act.lower().endswith(_IGNORED_ACTIVITY_SUFFIXES):
+            if _looks_like_activity_name(act):
                 _add_pkg(pkg)
             continue
 
@@ -652,7 +827,7 @@ def parse_query_activities_packages(raw_output: str) -> list[str]:
         m = _QUERY_ACTIVITY_COMPONENT_RE.match(line)
         if m:
             pkg, act = m.group(1), m.group(2)
-            if not act.lower().endswith(_IGNORED_ACTIVITY_SUFFIXES):
+            if _looks_like_activity_name(act):
                 _add_pkg(pkg)
             continue
 
@@ -662,7 +837,7 @@ def parse_query_activities_packages(raw_output: str) -> list[str]:
                 tm = _QUERY_ACTIVITY_COMPONENT_RE.match(tok)
                 if tm:
                     pkg, act = tm.group(1), tm.group(2)
-                    if not act.lower().endswith(_IGNORED_ACTIVITY_SUFFIXES):
+                    if _looks_like_activity_name(act):
                         _add_pkg(pkg)
 
     return packages

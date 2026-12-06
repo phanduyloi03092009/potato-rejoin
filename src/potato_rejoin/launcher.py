@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import math
 import re
 import shlex
 import threading
 import time
 from typing import Any, Optional
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import ParseResult, parse_qs, quote, urlencode, urlparse
 
 MAX_LAUNCH_DATA_BYTES = 200
 DEFAULT_PROTOCOL_ACTIVITY = "com.roblox.client.ActivityProtocolLaunch"
@@ -16,6 +17,8 @@ DEFAULT_SPLASH_ACTIVITY = "com.roblox.client.startup.ActivitySplash"
 
 _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
 _ACTIVITY_RE = re.compile(r"^[A-Za-z0-9_.$]+(?:/[A-Za-z0-9_.$]+)?$")
+_SCHEMELESS_URL_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:/|\?)")
+_RELATIVE_URL_PREFIXES = ("/share", "/games", "/navigation/", "share?", "games/", "navigation/share_links")
 
 
 def validate_package_name(package_name: str) -> str:
@@ -54,38 +57,121 @@ def validate_launch_data(launch_data: str) -> str:
     return launch_data
 
 
+def _parse_url_like(raw: str) -> Optional[ParseResult]:
+    """Parse full, protocol-relative, scheme-less domain, or known relative Roblox URLs."""
+    if "://" in raw:
+        return urlparse(raw)
+    if raw.startswith("//"):
+        return urlparse(f"https:{raw}")
+    if _SCHEMELESS_URL_RE.match(raw):
+        return urlparse(f"https://{raw}")
+    lower = raw.lower()
+    if lower.startswith(_RELATIVE_URL_PREFIXES):
+        path = raw if raw.startswith("/") else f"/{raw}"
+        return urlparse(f"https://www.roblox.com{path}")
+    return None
+
+
+def _get_qs_first(qs: Mapping[str, list[str]], *keys: str) -> str:
+    for key in keys:
+        vals = qs.get(key)
+        if vals:
+            return vals[0].strip()
+    wanted = {k.lower() for k in keys}
+    for k, vals in qs.items():
+        if k.lower() in wanted and vals:
+            return vals[0].strip()
+    return ""
+
+
+def _has_qs_key(qs: Mapping[str, list[str]], *keys: str) -> bool:
+    wanted = {k.lower() for k in keys}
+    return any(k.lower() in wanted for k in qs)
+
+
+def _extract_place_id_from_qs(qs: Mapping[str, list[str]]) -> Optional[int]:
+    raw_pid = _get_qs_first(qs, "placeId", "placeID", "placeid")
+    if raw_pid and raw_pid.isascii() and raw_pid.isdigit():
+        val = int(raw_pid)
+        return val if val > 0 else None
+    return None
+
+
+def _coerce_place_id(raw_place_id: Any) -> int:
+    if raw_place_id is None:
+        return 0
+    if isinstance(raw_place_id, bool):
+        raise ValueError(f"place_id must be an integer, got {raw_place_id!r}")
+    if isinstance(raw_place_id, int):
+        return raw_place_id
+    if isinstance(raw_place_id, float):
+        if not math.isfinite(raw_place_id) or not raw_place_id.is_integer():
+            raise ValueError(f"place_id must be a finite integer, got {raw_place_id!r}")
+        return int(raw_place_id)
+    if isinstance(raw_place_id, str):
+        cleaned = raw_place_id.strip()
+        if not cleaned:
+            return 0
+        body = cleaned[1:] if cleaned[0] in "+-" else cleaned
+        if not (body and body.isascii() and body.isdigit()):
+            raise ValueError(f"place_id must be an integer, got {raw_place_id!r}")
+        return int(cleaned)
+    raise ValueError(f"place_id must be an integer, got {raw_place_id!r}")
+
+
 def parse_private_server_input(raw_value: str) -> tuple[Optional[int], str]:
-    """Extract `(optional_place_id, link_code)` from either a raw code or full URL."""
+    """Extract `(optional_place_id, link_code)` from either a raw code, query fragment, or URL."""
+    if not isinstance(raw_value, str):
+        raise ValueError("private_server_code must be a string")
     raw = raw_value.strip()
     if not raw:
         raise ValueError("private_server_code must not be empty")
-    if "://" in raw:
-        parsed = urlparse(raw)
-        qs = parse_qs(parsed.query)
-        code = (qs.get("privateServerLinkCode") or qs.get("linkCode") or [""])[0].strip()
+    parsed = _parse_url_like(raw)
+    if parsed is not None:
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        code = _get_qs_first(qs, "privateServerLinkCode", "linkCode")
         if not code:
             raise ValueError(f"No privateServerLinkCode found in URL: {raw_value!r}")
         place_id: Optional[int] = None
         m = re.search(r"/games/(\d+)", parsed.path)
         if m:
             place_id = int(m.group(1))
+        if place_id is None:
+            place_id = _extract_place_id_from_qs(qs)
         return place_id, code
+    if "=" in raw:
+        qs = parse_qs(raw.lstrip("?"), keep_blank_values=True)
+        if _has_qs_key(qs, "privateServerLinkCode", "linkCode"):
+            code = _get_qs_first(qs, "privateServerLinkCode", "linkCode")
+            if not code:
+                raise ValueError(f"No privateServerLinkCode found in input: {raw_value!r}")
+            return _extract_place_id_from_qs(qs), code
     return None, raw
 
 
 def parse_share_link_input(raw_value: str) -> tuple[str, str]:
-    """Extract `(code, type)` from either a raw share code or a `/share?code=...` URL."""
+    """Extract `(code, type)` from either a raw share code, query fragment, or `/share?code=...` URL."""
+    if not isinstance(raw_value, str):
+        raise ValueError("share_code must be a string")
     raw = raw_value.strip()
     if not raw:
         raise ValueError("share_code must not be empty")
-    if "://" in raw:
-        parsed = urlparse(raw)
-        qs = parse_qs(parsed.query)
-        code = (qs.get("code") or [""])[0].strip()
-        link_type = (qs.get("type") or ["Server"])[0].strip() or "Server"
+    parsed = _parse_url_like(raw)
+    if parsed is not None:
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        code = _get_qs_first(qs, "code")
+        link_type = _get_qs_first(qs, "type") or "Server"
         if not code:
             raise ValueError(f"No share `code` found in URL: {raw_value!r}")
         return code, link_type
+    if "=" in raw:
+        qs = parse_qs(raw.lstrip("?"), keep_blank_values=True)
+        if _has_qs_key(qs, "code"):
+            code = _get_qs_first(qs, "code")
+            if not code:
+                raise ValueError(f"No share `code` found in input: {raw_value!r}")
+            link_type = _get_qs_first(qs, "type") or "Server"
+            return code, link_type
     return raw, "Server"
 
 
@@ -98,7 +184,7 @@ def build_roblox_uri(
     """Construct a verified `roblox://` deep link URI for an `AccountProfile` or mapping."""
     join_mode = _normalize_join_mode(_get_field(profile, "join_mode", "public"))
     raw_place_id = override_place_id if override_place_id is not None else _get_field(profile, "place_id", 0)
-    place_id = int(raw_place_id) if raw_place_id is not None else 0
+    place_id = _coerce_place_id(raw_place_id)
 
     launch_data = _get_field(profile, "launch_data", None)
     encoded_launch_data: Optional[str] = None
@@ -111,10 +197,13 @@ def build_roblox_uri(
         if not raw_share or not str(raw_share).strip():
             raise ValueError("share_code is required when join_mode is 'share_link'")
         code, link_type = parse_share_link_input(str(raw_share))
-        return (
-            f"roblox://navigation/share_links"
-            f"?code={quote(code, safe='')}&type={quote(link_type, safe='')}"
-        )
+        params = [
+            f"code={quote(code, safe='')}",
+            f"type={quote(link_type, safe='')}",
+        ]
+        if encoded_launch_data is not None:
+            params.append(f"launchData={encoded_launch_data}")
+        return f"roblox://navigation/share_links?{'&'.join(params)}"
 
     if join_mode == "private_server_link":
         raw_ps = _get_field(profile, "private_server_code", None)
@@ -182,7 +271,7 @@ def build_ios_shortcut_links(
     raw_place_id = (
         override_place_id if override_place_id is not None else _get_field(profile, "place_id", 0)
     )
-    place_id = int(raw_place_id) if raw_place_id is not None else 0
+    place_id = _coerce_place_id(raw_place_id)
 
     launch_data = _get_field(profile, "launch_data", None)
     encoded_launch_data = (
@@ -192,10 +281,13 @@ def build_ios_shortcut_links(
     if join_mode == "share_link" and override_place_id is None and override_job_id is None:
         raw_share = _get_field(profile, "share_code", None)
         code, link_type = parse_share_link_input(str(raw_share))
-        web_url = (
-            f"https://www.roblox.com/share"
-            f"?code={quote(code, safe='')}&type={quote(link_type, safe='')}"
-        )
+        share_params = [
+            f"code={quote(code, safe='')}",
+            f"type={quote(link_type, safe='')}",
+        ]
+        if encoded_launch_data is not None:
+            share_params.append(f"launchData={encoded_launch_data}")
+        web_url = f"https://www.roblox.com/share?{'&'.join(share_params)}"
     else:
         params: list[str] = []
         if join_mode == "private_server_link":
@@ -235,8 +327,16 @@ def _validate_uri_safe(uri: str) -> str:
         raise ValueError("URI must be a non-empty string")
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in uri):
         raise ValueError("URI must not contain whitespace or control characters")
-    if not (uri.startswith("roblox://") or uri.startswith("robloxmobile://") or uri.startswith("https://")):
+    lower = uri.lower()
+    matched_scheme: Optional[str] = None
+    for scheme in ("roblox://", "robloxmobile://", "https://"):
+        if lower.startswith(scheme):
+            matched_scheme = scheme
+            break
+    if matched_scheme is None:
         raise ValueError(f"Unsupported URI scheme for launch: {uri!r}")
+    if len(uri) <= len(matched_scheme):
+        raise ValueError(f"URI missing target after scheme: {uri!r}")
     return uri
 
 
@@ -312,13 +412,19 @@ def build_am_start_args(
     return args
 
 
+_SHELL_QUOTE_TRIGGER_CHARS = frozenset(' \t\n"\'$`();|<>&*?[]~#\\!')
+
+
 def escape_posix_double_quoted(value: str) -> str:
-    """Escape special characters and `&` (`\\&`) for POSIX double-quoted shell strings."""
+    """Escape characters special inside POSIX double quotes (`\\`, `"`, `$`, `` ` ``).
+
+    Per POSIX.1-2017 §2.2.3, `&` is literal inside double quotes; prefixing it with
+    `\\` would preserve a literal backslash and corrupt URI query parameters.
+    """
     out = value.replace("\\", "\\\\")
     out = out.replace('"', '\\"')
     out = out.replace("$", "\\$")
     out = out.replace("`", "\\`")
-    out = out.replace("&", "\\&")
     return f'"{out}"'
 
 
@@ -329,7 +435,7 @@ def build_am_start_shell(
     use_monkey: bool = False,
     windowing_mode: Optional[int] = None,
 ) -> str:
-    """Build a POSIX shell command string with double-quoted URI and escaped `\\&`."""
+    """Build a POSIX shell command string with double-quoted URI (no spurious `\\&`)."""
     args = build_am_start_args(
         package_name=package_name,
         uri=uri,
@@ -341,7 +447,7 @@ def build_am_start_shell(
     for idx, token in enumerate(args):
         if idx > 0 and args[idx - 1] == "-d":
             parts.append(escape_posix_double_quoted(token))
-        elif "&" in token or any(ch in token for ch in ' \t\n"\'$`();|<>'):
+        elif any(ch in _SHELL_QUOTE_TRIGGER_CHARS for ch in token):
             parts.append(escape_posix_double_quoted(token))
         else:
             parts.append(token)
@@ -363,14 +469,18 @@ class SequentialLaunchScheduler:
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
-        if stagger_sec < 0:
-            raise ValueError(f"stagger_sec must be >= 0, got {stagger_sec}")
+        if (
+            isinstance(stagger_sec, bool)
+            or not isinstance(stagger_sec, (int, float))
+            or not math.isfinite(stagger_sec)
+            or stagger_sec < 0
+        ):
+            raise ValueError(f"stagger_sec must be a finite number >= 0, got {stagger_sec!r}")
         self._stagger_sec = float(stagger_sec)
         self._clock = clock
         self._sleeper = sleeper
         self._lock = threading.Lock()
         self._last_launch_at: Optional[float] = None
-        self._last_launch_by_package: dict[str, float] = {}
 
     @property
     def stagger_sec(self) -> float:
@@ -397,19 +507,27 @@ class SequentialLaunchScheduler:
 
     def wait_for_slot(self, package_name: Optional[str] = None) -> float:
         """Sleep if needed until stagger elapsed, record launch timestamp, and return waited seconds."""
-        waited = 0.0
+        del package_name  # Global device-wide stagger protects CPU/RAM/thermal across all tabs.
         with self._lock:
+            now = self._clock()
             if self._last_launch_at is not None and self._stagger_sec > 0.0:
-                now = self._clock()
                 remaining = (self._last_launch_at + self._stagger_sec) - now
-                if remaining > 0.0:
-                    self._sleeper(remaining)
-                    waited = remaining
+            else:
+                remaining = 0.0
+            if remaining > 0.0:
+                assert self._last_launch_at is not None
+                reserved = self._last_launch_at + self._stagger_sec
+                self._last_launch_at = reserved
+            else:
+                self._last_launch_at = now
+                return 0.0
+
+        self._sleeper(remaining)
+        with self._lock:
             recorded = self._clock()
-            self._last_launch_at = recorded
-            if package_name:
-                self._last_launch_by_package[package_name] = recorded
-        return waited
+            if self._last_launch_at is not None and recorded > self._last_launch_at:
+                self._last_launch_at = recorded
+        return remaining
 
     def record_launch(
         self,
@@ -417,14 +535,12 @@ class SequentialLaunchScheduler:
         timestamp: Optional[float] = None,
     ) -> None:
         """Record a launch timestamp manually without sleeping."""
+        del package_name
         with self._lock:
             ts = self._clock() if timestamp is None else float(timestamp)
             self._last_launch_at = ts
-            if package_name:
-                self._last_launch_by_package[package_name] = ts
 
     def reset(self) -> None:
         """Clear launch history."""
         with self._lock:
             self._last_launch_at = None
-            self._last_launch_by_package.clear()

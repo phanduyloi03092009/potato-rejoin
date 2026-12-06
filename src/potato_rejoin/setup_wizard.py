@@ -26,6 +26,38 @@ from .models import (
 
 DEFAULT_ANDROID_STORAGE_ROOT = "/storage/emulated/0"
 _STORAGE_PREFIX = "/storage/emulated/0/"
+DEFAULT_WIZARD_PLACE_ID = 2753915549
+DEFAULT_PACKAGE_PREFIXES: tuple[str, ...] = ("com.roblox", "zam.delt")
+_ROBLOX_SCHEMELESS_URL_RE = re.compile(
+    r"^(?:www\.|web\.|m\.)?(?:roblox\.com|ro\.blox\.com)/",
+    re.IGNORECASE,
+)
+
+
+def _canonical_dedup_path(path: Optional[str], *, use_realpath: bool) -> Optional[str]:
+    if path is None or not use_realpath:
+        return path
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+def _list_packages_safe(backend: PrivilegeBackend, prefixes: Sequence[str]) -> list[str]:
+    cleaned = [p for p in dict.fromkeys(str(x).strip() for x in prefixes) if p]
+    if not cleaned:
+        return []
+    try:
+        return list(backend.list_packages(prefix=tuple(cleaned)))
+    except TypeError:
+        merged: list[str] = []
+        seen: set[str] = set()
+        for pref in cleaned:
+            for pkg in backend.list_packages(prefix=pref):
+                if pkg not in seen:
+                    seen.add(pkg)
+                    merged.append(pkg)
+        return merged
 
 EXECUTOR_PRESETS: dict[str, dict[str, Any]] = {
     "Delta": {
@@ -312,7 +344,12 @@ def discover_executor_paths(
                     break
 
             if ws_found is not None or ae_found is not None:
-                key = (exec_name, ws_found, ae_found)
+                use_rp = backend is None
+                key = (
+                    exec_name,
+                    _canonical_dedup_path(ws_found, use_realpath=use_rp),
+                    _canonical_dedup_path(ae_found, use_realpath=use_rp),
+                )
                 if key not in seen_entries:
                     seen_entries.add(key)
                     discovered.append(
@@ -332,7 +369,7 @@ def discover_executor_paths(
     probe_pkgs = list(packages) if packages is not None else []
     if not probe_pkgs and backend is not None and can_probe_scoped:
         try:
-            probe_pkgs = backend.list_packages(prefix="com.roblox")
+            probe_pkgs = _list_packages_safe(backend, DEFAULT_PACKAGE_PREFIXES)
         except Exception:
             probe_pkgs = []
 
@@ -358,7 +395,12 @@ def discover_executor_paths(
                             break
 
                     if ws_found is not None or ae_found is not None:
-                        key = (exec_name, ws_found, ae_found)
+                        use_rp = backend is None
+                        key = (
+                            exec_name,
+                            _canonical_dedup_path(ws_found, use_realpath=use_rp),
+                            _canonical_dedup_path(ae_found, use_realpath=use_rp),
+                        )
                         if key not in seen_entries:
                             seen_entries.add(key)
                             discovered.append(
@@ -413,25 +455,64 @@ def _resolve_wizard_join_target(
 
     if share_or_vip_url is not None and share_or_vip_url.strip():
         raw_url = share_or_vip_url.strip()
-        lower_url = raw_url.lower()
-        looks_like_vip = (
-            "privateserverlinkcode=" in lower_url
-            or "linkcode=" in lower_url
-            or "/games/" in lower_url
-            or requested_mode == JoinMode.PRIVATE_SERVER_LINK
+        if "://" not in raw_url and _ROBLOX_SCHEMELESS_URL_RE.match(raw_url):
+            parse_url = f"https://{raw_url}"
+        else:
+            parse_url = raw_url
+        lower_url = parse_url.lower()
+
+        # Prioritize explicit URL markers before requested_mode so modern Roblox
+        # VIP `/share?code=...&type=Server` links route to SHARE_LINK instead of crashing.
+        has_vip_code_marker = (
+            "privateserverlinkcode=" in lower_url or "linkcode=" in lower_url
         )
-        looks_like_share = (
-            "/share" in lower_url
-            or "share_links" in lower_url
-            or requested_mode == JoinMode.SHARE_LINK
-        ) and not looks_like_vip
+        has_share_marker = "/share" in lower_url or "share_links" in lower_url
+        has_games_marker = "/games/" in lower_url
 
-        if looks_like_share:
-            share_code, _ = parse_share_link_input(raw_url)
-            place_id = default_place_id if default_place_id > 0 else 0
-            return JoinMode.SHARE_LINK, place_id, None, share_code
+        if has_vip_code_marker:
+            parsed_place, ps_code = parse_private_server_input(parse_url)
+            place_id = (
+                parsed_place
+                if (parsed_place is not None and parsed_place > 0)
+                else default_place_id
+            )
+            if place_id <= 0:
+                raise ValueError(
+                    "A positive place_id is required for private_server_link when URL lacks /games/<id>"
+                )
+            return JoinMode.PRIVATE_SERVER_LINK, place_id, ps_code, None
 
-        parsed_place, ps_code = parse_private_server_input(raw_url)
+        if has_share_marker:
+            share_code, link_type = parse_share_link_input(parse_url)
+            stored_share = share_code if link_type == "Server" else parse_url
+            place_id = (
+                default_place_id
+                if (default_place_id > 0 and default_place_id != DEFAULT_WIZARD_PLACE_ID)
+                else 0
+            )
+            return JoinMode.SHARE_LINK, place_id, None, stored_share
+
+        if has_games_marker:
+            game_match = re.search(r"/games/(\d+)", parse_url)
+            if game_match and int(game_match.group(1)) > 0:
+                target_mode = (
+                    requested_mode
+                    if requested_mode in (JoinMode.PUBLIC, JoinMode.AUTO_HOP)
+                    else JoinMode.PUBLIC
+                )
+                return target_mode, int(game_match.group(1)), None, None
+
+        if requested_mode == JoinMode.SHARE_LINK:
+            share_code, link_type = parse_share_link_input(parse_url)
+            stored_share = share_code if link_type == "Server" else parse_url
+            place_id = (
+                default_place_id
+                if (default_place_id > 0 and default_place_id != DEFAULT_WIZARD_PLACE_ID)
+                else 0
+            )
+            return JoinMode.SHARE_LINK, place_id, None, stored_share
+
+        parsed_place, ps_code = parse_private_server_input(parse_url)
         place_id = parsed_place if (parsed_place is not None and parsed_place > 0) else default_place_id
         if place_id <= 0:
             raise ValueError(
@@ -454,16 +535,26 @@ def _resolve_wizard_join_target(
 def auto_setup_config(
     backend: PrivilegeBackend,
     *,
-    default_place_id: int = 2753915549,
+    default_place_id: int = DEFAULT_WIZARD_PLACE_ID,
     join_mode: str | JoinMode = "public",
     share_or_vip_url: Optional[str] = None,
     server_port: int = 8787,
     extract_root_cookies: bool = False,
     cookie_output_dir: Optional[str | Path] = None,
+    package_prefixes: Optional[Sequence[str]] = None,
 ) -> tuple[PotatoConfig, dict[str, Any]]:
     """Scan device Roblox packages and executor folders to build a validated ``PotatoConfig``."""
     if isinstance(server_port, bool) or not isinstance(server_port, int) or not (1 <= server_port <= 65535):
         raise ValueError(f"server_port must be an integer in 1..65535, got {server_port!r}")
+
+    if package_prefixes is None:
+        eff_prefixes = list(DEFAULT_PACKAGE_PREFIXES)
+    elif isinstance(package_prefixes, str):
+        raise ValueError("package_prefixes must be a sequence of strings, not str")
+    else:
+        eff_prefixes = list(dict.fromkeys(str(p).strip() for p in package_prefixes if str(p).strip()))
+        if not eff_prefixes:
+            raise ValueError("package_prefixes must contain at least one non-empty prefix")
 
     resolved_mode, resolved_place_id, ps_code, share_code = _resolve_wizard_join_target(
         default_place_id=default_place_id,
@@ -471,7 +562,7 @@ def auto_setup_config(
         share_or_vip_url=share_or_vip_url,
     )
 
-    packages = _sort_roblox_packages(backend.list_packages(prefix="com.roblox"))
+    packages = _sort_roblox_packages(_list_packages_safe(backend, eff_prefixes))
     discovered = discover_executor_paths(backend=backend, packages=packages)
 
     scoped_ws_by_pkg: dict[str, str] = {}
@@ -505,6 +596,11 @@ def auto_setup_config(
 
     accounts: list[AccountProfile] = []
     shared_ws_idx = 0
+    shared_ws_usage: dict[str, int] = {}
+    delta_shared_ws = next(
+        (w for w in shared_workspaces if "delta" in w.lower()),
+        None,
+    )
     for idx, pkg in enumerate(packages):
         tag, label = _classify_package(pkg)
         acc_id = f"acc-{tag}-{idx + 1}"
@@ -513,6 +609,10 @@ def auto_setup_config(
         workspace: Optional[str] = None
         if pkg in scoped_ws_by_pkg:
             workspace = scoped_ws_by_pkg[pkg]
+        elif len(shared_workspaces) == 1:
+            workspace = shared_workspaces[0]
+        elif delta_shared_ws is not None and "delt" in pkg.lower():
+            workspace = delta_shared_ws
         elif shared_ws_idx < len(shared_workspaces):
             workspace = shared_workspaces[shared_ws_idx]
             shared_ws_idx += 1
@@ -521,6 +621,8 @@ def auto_setup_config(
                 f"Package {pkg} has no dedicated Workspace folder; configure PACKAGE_HINT={pkg!r} "
                 "in potato_bridge.luau to report via HTTP bridge without overwriting another tab."
             )
+        if workspace is not None and pkg not in scoped_ws_by_pkg:
+            shared_ws_usage[workspace] = shared_ws_usage.get(workspace, 0) + 1
 
         cookie_ref = f"env:ROBLOX_COOKIE_{idx + 1}"
         if extract_root_cookies and can_extract:
@@ -543,7 +645,12 @@ def auto_setup_config(
                         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
                         fd = os.open(str(cookie_file), flags, 0o600)
                         try:
-                            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            handle = os.fdopen(fd, "w", encoding="utf-8")
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        try:
+                            with handle:
                                 handle.write(extracted.cookie + "\n")
                         finally:
                             try:
@@ -590,6 +697,13 @@ def auto_setup_config(
     adb_serial = getattr(backend, "serial", None)
     rish_path = getattr(backend, "rish_path", None)
 
+    for shared_ws, count in shared_ws_usage.items():
+        if count > 1:
+            warnings.append(
+                f"{count} accounts share Workspace {shared_ws}; set username/user_id (or sync cookies) "
+                "so per-UserId potato_heartbeat_<UserId>.json files route to the exact clone."
+            )
+
     cfg = PotatoConfig(
         backend_mode=cfg_backend_mode,
         adb_serial=adb_serial if isinstance(adb_serial, str) and adb_serial.strip() else None,
@@ -597,6 +711,7 @@ def auto_setup_config(
         accounts=accounts,
         optimizer=OptimizerConfig(apply_on_start=False, wake_lock=True),
         server=ServerConfig(host="127.0.0.1", port=server_port),
+        package_prefixes=eff_prefixes,
     )
     validate_config(cfg)
 
@@ -646,6 +761,10 @@ def render_customized_bridge_luau(
         raise ValueError(f"fps_cap must be a non-negative integer, got {fps_cap!r}")
     if not isinstance(black_screen, bool):
         raise ValueError(f"black_screen must be a bool, got {black_screen!r}")
+    if not isinstance(http_endpoint, str):
+        raise ValueError(
+            f"http_endpoint must be a string, got {type(http_endpoint).__name__}"
+        )
     if not isinstance(custom_script_url, str):
         raise ValueError(
             f"custom_script_url must be a string, got {type(custom_script_url).__name__}"
@@ -759,9 +878,10 @@ def deploy_lua_bridge(
                         }
                     )
                     continue
-                ok = bool(write_fn(dest_str, rendered))
-                results.append(
-                    {
+                byte_len = len(rendered.encode("utf-8"))
+                try:
+                    ok = bool(write_fn(dest_str, rendered))
+                    entry_res: dict[str, Any] = {
                         "target_dir": target_dir,
                         "path": dest_str,
                         "filename": fname,
@@ -769,25 +889,53 @@ def deploy_lua_bridge(
                         "written": ok,
                         "dry_run": False,
                         "mode": "backend",
-                        "bytes": len(rendered.encode("utf-8")),
+                        "bytes": byte_len,
                     }
-                )
+                except Exception as exc:
+                    entry_res = {
+                        "target_dir": target_dir,
+                        "path": dest_str,
+                        "filename": fname,
+                        "ok": False,
+                        "written": False,
+                        "dry_run": False,
+                        "mode": "backend",
+                        "bytes": byte_len,
+                        "error": str(exc),
+                    }
+                results.append(entry_res)
             else:
                 dest_path = Path(dest_str)
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                dest_path.write_text(rendered, encoding="utf-8", newline="\n")
-                results.append(
-                    {
-                        "target_dir": target_dir,
-                        "path": str(dest_path),
-                        "filename": fname,
-                        "ok": True,
-                        "written": True,
-                        "dry_run": False,
-                        "mode": "local",
-                        "bytes": len(rendered.encode("utf-8")),
-                    }
-                )
+                byte_len = len(rendered.encode("utf-8"))
+                try:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    dest_path.write_text(rendered, encoding="utf-8", newline="\n")
+                    results.append(
+                        {
+                            "target_dir": target_dir,
+                            "path": str(dest_path),
+                            "filename": fname,
+                            "ok": True,
+                            "written": True,
+                            "dry_run": False,
+                            "mode": "local",
+                            "bytes": byte_len,
+                        }
+                    )
+                except OSError as exc:
+                    results.append(
+                        {
+                            "target_dir": target_dir,
+                            "path": str(dest_path),
+                            "filename": fname,
+                            "ok": False,
+                            "written": False,
+                            "dry_run": False,
+                            "mode": "local",
+                            "bytes": byte_len,
+                            "error": str(exc),
+                        }
+                    )
 
     return results
 

@@ -132,8 +132,12 @@ def _use_menu_color(stream: Any = None) -> bool:
                     or os.environ.get("ANSICON")
                 )
         except Exception:
-            pass
-        return True
+            return False
+        return bool(
+            os.environ.get("WT_SESSION")
+            or os.environ.get("TERM_PROGRAM")
+            or os.environ.get("ANSICON")
+        )
     return True
 
 
@@ -169,21 +173,48 @@ def _print_menu_block(
     items: Sequence[tuple[str, str, str, bool]],
     *,
     use_color: bool,
+    max_width: Optional[int] = None,
 ) -> None:
     if heading is not None:
         _print(cli, "")
-        _print(cli, _style_menu_heading(heading, use_color=use_color))
+        shown_heading = _truncate_line(heading, max_width) if max_width is not None else heading
+        _print(cli, _style_menu_heading(shown_heading, use_color=use_color))
     for prefix_num, label, num_color, highlight in items:
+        shown_label = label
+        if max_width is not None:
+            label_budget = max(4, max_width - len(prefix_num) - 2)
+            shown_label = _truncate_line(label, label_budget)
         _print(
             cli,
             _style_menu_option(
                 prefix_num,
-                label,
+                shown_label,
                 use_color=use_color,
                 num_color=num_color,
                 highlight_label=highlight,
             ),
         )
+
+
+def _detect_url_target(cli: Any, raw: str) -> Optional[dict[str, Any]]:
+    """Delegate Roblox URL auto-detection to `cli._detect_target_from_url`."""
+    detector = getattr(cli, "_detect_target_from_url", None)
+    if callable(detector):
+        return detector(raw)
+    return _resolve_cli(None)._detect_target_from_url(raw)
+
+
+def _split_prefixes(
+    cli: Any,
+    raw: Optional[str],
+    *,
+    default: Sequence[str] = ("com.roblox", "zam.delt"),
+) -> tuple[list[str], Optional[str]]:
+    """Delegate package-prefix splitting and typo repair to `cli._split_package_prefixes`."""
+    splitter = getattr(cli, "_split_package_prefixes", None)
+    if callable(splitter):
+        return splitter(raw, default=default)
+    return _resolve_cli(None)._split_package_prefixes(raw, default=default)
 
 
 def _resolve_cli(cli_mod: Any = None) -> Any:
@@ -206,17 +237,20 @@ def _print(cli: Any, text: str = "") -> None:
 
 _PASTE_PREFIX_SEQUENCES = ("\x1b[200~", "^[[200~")
 _PASTE_SUFFIX_SEQUENCES = ("\x1b[201~", "^[[201~")
+_CSI_SEQ_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _COOKIE_LIST_FILE_EXTS = (".txt", ".cookie", ".list")
 
 
 def _sanitize_terminal_paste_input(raw: str) -> str:
-    """Strip ANSI/XTerm bracketed-paste wrappers and stray trailing `~` from paste."""
+    """Strip ANSI/XTerm bracketed-paste wrappers, CSI escapes, BOM, and stray trailing `~`."""
     text = raw
     has_paste_prefix = any(seq in text for seq in _PASTE_PREFIX_SEQUENCES)
     has_paste_suffix = any(seq in text for seq in _PASTE_SUFFIX_SEQUENCES)
     for seq in (*_PASTE_PREFIX_SEQUENCES, *_PASTE_SUFFIX_SEQUENCES):
         text = text.replace(seq, "")
+    if "\x1b[" in text:
+        text = _CSI_SEQ_RE.sub("", text)
     text = text.strip().lstrip("\ufeff").strip()
     if has_paste_prefix and text.endswith("~"):
         if len(text) > 1 or not has_paste_suffix:
@@ -351,7 +385,7 @@ def _print_guest_clone_cookie_hint(
     _print(
         cli,
         "       Hãy mở app Clone để đăng nhập trực tiếp trong app, hoặc dán TK:MK:CK / .ROBLOSECURITY "
-        "vào [8] Login via cookie hoặc [3] Shop Quick Setup.",
+        "qua mục Cookie / Cài nhanh (Simple [1]/[5], Menu [12]/[q]/[5], Shouko [3]/[8]).",
     )
 
 
@@ -398,9 +432,20 @@ def _classify_package(pkg: str) -> str:
     return "Clone/Mod"
 
 
-_MAGISK_SU_DISK_PATHS = ("/sbin/su", "/debug_ramdisk/su")
+_DEFAULT_MAGISK_SU_DISK_PATHS: tuple[str, ...] = ("/sbin/su", "/debug_ramdisk/su")
+try:
+    from .backends import _SU_FALLBACK_PATHS as _BACKEND_SU_FALLBACK_PATHS
+except ImportError:
+    _BACKEND_SU_FALLBACK_PATHS = _DEFAULT_MAGISK_SU_DISK_PATHS
+_MAGISK_SU_DISK_PATHS: tuple[str, ...] = tuple(
+    dict.fromkeys((*_DEFAULT_MAGISK_SU_DISK_PATHS, *_BACKEND_SU_FALLBACK_PATHS))
+)
 _MAGISK_ROOT_WARNING = (
     "Magisk chưa cấp Root cho Termux — mở Magisk -> Siêu người dùng -> gạt BẬT Termux!"
+)
+_CLOUD_PHONE_ROOT_HINT = (
+    "Termux 'su' stub báo 'No su program found' (chưa có su thật). "
+    "Trên Cloud Phone hãy bật nút 'R ROOT' rồi khởi động lại máy, hoặc dùng Shizuku / ADB 127.0.0.1:5555."
 )
 
 
@@ -411,18 +456,22 @@ def _safe_path_exists(path: str) -> bool:
         return False
 
 
-def detect_magisk_permission_warning(
+_UNSET_ARG = object()
+_MENU_ENV_CACHE_TTL_SEC = 60.0
+
+
+def _probe_magisk_permission(
     report: Any,
     *,
     probed: bool = True,
-) -> Optional[str]:
-    """Return a clear Magisk warning when Termux sees `su` on disk without Root uid=0."""
+) -> tuple[Optional[str], bool]:
+    """Return ``(warning, root_uid0_confirmed)`` without any global caching."""
     if report is None:
-        return None
-    if not bool(getattr(report, "is_termux", False)):
-        return None
+        return None, False
     if bool(getattr(report, "root_available", False)):
-        return None
+        return None, True
+    if not bool(getattr(report, "is_termux", False)):
+        return None, False
 
     disk_su = [p for p in _MAGISK_SU_DISK_PATHS if _safe_path_exists(p)]
     binaries = getattr(report, "binaries", None)
@@ -430,11 +479,18 @@ def detect_magisk_permission_warning(
     has_su = bool(getattr(report, "has_su", False))
 
     if not disk_su and not bin_su and not has_su:
-        return None
+        return None, False
 
     notes = getattr(report, "notes", None) or []
     if probed and has_su and any("denied" in str(n).lower() for n in notes):
-        return _MAGISK_ROOT_WARNING
+        return _MAGISK_ROOT_WARNING, False
+    if (
+        probed
+        and not has_su
+        and not disk_su
+        and any("no su program found" in str(n).lower() for n in notes)
+    ):
+        return None, False
 
     candidates: list[str] = []
     for cand in [bin_su, *disk_su]:
@@ -442,23 +498,134 @@ def detect_magisk_permission_warning(
             candidates.append(cand)
 
     if not candidates:
-        return _MAGISK_ROOT_WARNING if (probed and has_su) else None
+        return (_MAGISK_ROOT_WARNING if (probed and has_su) else None), False
 
+    saw_real_su_failure = False
     for su_cmd in candidates:
+        cmd_argv = (
+            [su_cmd, "su", "-c", "id"]
+            if os.path.basename(su_cmd).lower() == "magisk"
+            else [su_cmd, "-c", "id"]
+        )
         try:
             proc = subprocess.run(
-                [su_cmd, "-c", "id"],
+                cmd_argv,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=1.5,
                 check=False,
             )
-            if proc.returncode == 0 and "uid=0" in (proc.stdout or ""):
-                return None
+            out_txt = proc.stdout or ""
+            err_txt = proc.stderr or ""
+            if proc.returncode == 0 and "uid=0" in out_txt:
+                return None, True
+            combined_low = f"{out_txt}\n{err_txt}".lower()
+            if (
+                "no su program found" in combined_low
+                or "no superuser binary detected" in combined_low
+            ):
+                continue
+            saw_real_su_failure = True
+        except FileNotFoundError:
+            continue
         except (OSError, subprocess.SubprocessError):
+            saw_real_su_failure = True
             continue
 
-    return _MAGISK_ROOT_WARNING
+    if not saw_real_su_failure:
+        return None, False
+    return _MAGISK_ROOT_WARNING, False
+
+
+def detect_magisk_permission_warning(
+    report: Any,
+    *,
+    probed: bool = True,
+) -> Optional[str]:
+    """Return a clear Magisk warning when Termux sees `su` on disk without Root uid=0."""
+    warning, _ = _probe_magisk_permission(report, probed=probed)
+    return warning
+
+
+_DEFAULT_DETECT_MAGISK = detect_magisk_permission_warning
+
+
+def _resolve_magisk_probe(
+    report: Any,
+    *,
+    probed: bool = False,
+) -> tuple[Optional[str], bool]:
+    """Probe Magisk permission while respecting monkeypatches on `detect_magisk_permission_warning`."""
+    if detect_magisk_permission_warning is _DEFAULT_DETECT_MAGISK:
+        return _probe_magisk_permission(report, probed=probed)
+    warning = detect_magisk_permission_warning(report, probed=probed)
+    return warning, bool(report is not None and getattr(report, "root_available", False))
+
+
+def _load_config_for_header(
+    cfg_p: Path,
+    config_cache: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[PotatoConfig], Optional[str]]:
+    """Load *cfg_p* for menu headers, caching per loop on ``(path, st_mtime_ns, st_size)``."""
+    try:
+        st = cfg_p.stat()
+    except OSError:
+        if config_cache is not None:
+            config_cache.clear()
+        return None, None
+    if not stat.S_ISREG(st.st_mode):
+        if config_cache is not None:
+            config_cache.clear()
+        return None, None
+
+    cache_key = (str(cfg_p), st.st_mtime_ns, st.st_size)
+    if config_cache is not None and config_cache.get("key") == cache_key:
+        return config_cache.get("cfg"), config_cache.get("error")
+
+    cfg: Optional[PotatoConfig] = None
+    cfg_error: Optional[str] = None
+    try:
+        cfg = load_config(cfg_p)
+    except (OSError, ValueError) as exc:
+        cfg_error = str(exc)
+
+    if config_cache is not None:
+        config_cache["key"] = cache_key
+        config_cache["cfg"] = cfg
+        config_cache["error"] = cfg_error
+    return cfg, cfg_error
+
+
+def _get_cached_menu_env(
+    cli: Any,
+    cache: dict[str, Any],
+    *,
+    ttl_sec: float = _MENU_ENV_CACHE_TTL_SEC,
+) -> tuple[Any, Optional[str], bool]:
+    """Return loop-scoped ``(env_report, magisk_warn, root_confirmed)`` cached for *ttl_sec*."""
+    now = time.monotonic()
+    ts = cache.get("ts")
+    if ts is not None and (now - ts) < ttl_sec:
+        return (
+            cache.get("env_report"),
+            cache.get("magisk_warn"),
+            bool(cache.get("root_confirmed", False)),
+        )
+
+    env_report: Any = None
+    detect_fn = getattr(cli, "detect_environment", None)
+    if callable(detect_fn):
+        try:
+            env_report = detect_fn(probe=False)
+        except Exception:
+            env_report = None
+    magisk_warn, root_confirmed = _resolve_magisk_probe(env_report, probed=False)
+    cache["ts"] = now
+    cache["env_report"] = env_report
+    cache["magisk_warn"] = magisk_warn
+    cache["root_confirmed"] = root_confirmed
+    return env_report, magisk_warn, root_confirmed
 
 
 def _wrap_warning_lines(warning: str, width: int) -> list[str]:
@@ -541,8 +708,40 @@ def get_responsive_menu_width(max_width: int = 62, min_width: int = 36) -> int:
     """Return terminal banner width clamped cleanly for narrow Termux screens."""
     if max_width < min_width:
         max_width = min_width
-    cols = shutil.get_terminal_size((44, 24)).columns
-    return max(min_width, min(max_width, int(cols)))
+    cols = -1
+    try:
+        cols = int(shutil.get_terminal_size((-1, -1)).columns)
+    except Exception:
+        cols = -1
+    if cols <= 0:
+        for stream in (sys.stdout, sys.stderr, sys.stdin):
+            if stream is None:
+                continue
+            try:
+                probed = os.get_terminal_size(stream.fileno()).columns
+                if probed > 0:
+                    cols = int(probed)
+                    break
+            except Exception:
+                continue
+    if cols <= 0 and os.name == "posix":
+        tty_fd: Optional[int] = None
+        try:
+            tty_fd = os.open("/dev/tty", os.O_RDONLY | getattr(os, "O_NOCTTY", 0))
+            probed = os.get_terminal_size(tty_fd).columns
+            if probed > 0:
+                cols = int(probed)
+        except Exception:
+            pass
+        finally:
+            if tty_fd is not None:
+                try:
+                    os.close(tty_fd)
+                except OSError:
+                    pass
+    if cols <= 0:
+        cols = 44
+    return max(min_width, min(max_width, cols))
 
 
 def build_menu_status_header(
@@ -555,21 +754,20 @@ def build_menu_status_header(
     use_color: bool = False,
     env_report: Any = None,
     include_magisk_warning: bool = True,
+    magisk_warning: Any = _UNSET_ARG,
+    width: Optional[int] = None,
+    root_confirmed: Optional[bool] = None,
+    config_cache: Optional[dict[str, Any]] = None,
 ) -> list[str]:
     """Build responsive header lines showing version, backend tier, and config status."""
     cli = _resolve_cli(cli_mod)
-    width = get_responsive_menu_width()
+    if width is None:
+        width = get_responsive_menu_width()
     border = "=" * width
     version = str(getattr(cli, "__version__", "0.1.0"))
 
     cfg_p = Path(config_path)
-    cfg: Optional[PotatoConfig] = None
-    cfg_error: Optional[str] = None
-    if cfg_p.is_file():
-        try:
-            cfg = load_config(cfg_p)
-        except (OSError, ValueError) as exc:
-            cfg_error = str(exc)
+    cfg, cfg_error = _load_config_for_header(cfg_p, config_cache)
 
     if env_report is None:
         detect_fn = getattr(cli, "detect_environment", None)
@@ -579,6 +777,15 @@ def build_menu_status_header(
             except Exception:
                 env_report = None
 
+    probe_root_ok = bool(root_confirmed)
+    if magisk_warning is not _UNSET_ARG:
+        magisk_warn = magisk_warning if include_magisk_warning else None
+    elif include_magisk_warning:
+        magisk_warn, probed_root = _resolve_magisk_probe(env_report, probed=probe)
+        probe_root_ok = probe_root_ok or probed_root
+    else:
+        magisk_warn = None
+
     if mock:
         backend_label = "mock (simulation)"
     elif backend_override:
@@ -587,6 +794,8 @@ def build_menu_status_header(
         backend_label = f"{cfg.backend_mode.value} (config)"
     elif env_report is not None:
         rec = getattr(env_report, "recommended_mode", "auto")
+        if probe_root_ok and not getattr(env_report, "root_available", False):
+            rec = BackendMode.ROOT.value
         if getattr(env_report, "is_termux", False):
             backend_label = f"{rec} (Termux)"
         else:
@@ -617,11 +826,6 @@ def build_menu_status_header(
     cfg_plain = _truncate_line(f"  Config : {cfg_status}", width)
     play_warn = getattr(env_report, "termux_playstore_warning", None) if env_report else None
     warn_plain = _truncate_line(f"  [!] {play_warn}", width) if play_warn else None
-    magisk_warn = (
-        detect_magisk_permission_warning(env_report, probed=probe)
-        if include_magisk_warning
-        else None
-    )
     magisk_lines = _wrap_warning_lines(magisk_warn, width) if magisk_warn else []
 
     if not use_color:
@@ -804,9 +1008,12 @@ def install_termux_shortcut_and_alias(
         has_prj = bool(re.search(r"(?m)^\s*alias\s+prj=", existing_lf))
         has_potato = bool(re.search(r"(?m)^\s*alias\s+potato=", existing_lf))
         has_shouko = bool(re.search(r"(?m)^\s*alias\s+shouko=", existing_lf))
+        has_ez = bool(re.search(r"(?m)^\s*alias\s+ez=", existing_lf))
 
         shouko_cmd = "potato-rejoin shouko" if effective_cmd == "potato-rejoin" else f"{effective_cmd} shouko"
         shouko_alias_value = shlex.quote(shouko_cmd)
+        ez_cmd = "potato-rejoin simple" if effective_cmd == "potato-rejoin" else f"{effective_cmd} simple"
+        ez_alias_value = shlex.quote(ez_cmd)
 
         block_lines = [_ALIAS_BLOCK_START]
         if has_block or not has_prj:
@@ -818,6 +1025,9 @@ def install_termux_shortcut_and_alias(
         if has_block or not has_shouko:
             block_lines.append(f"alias shouko={shouko_alias_value}")
             aliases_written.append("shouko")
+        if has_block or not has_ez:
+            block_lines.append(f"alias ez={ez_alias_value}")
+            aliases_written.append("ez")
         block_lines.append(_ALIAS_BLOCK_END)
         new_block = "\n".join(block_lines) + "\n"
 
@@ -826,7 +1036,7 @@ def install_termux_shortcut_and_alias(
                 re.escape(_ALIAS_BLOCK_START) + r".*?" + re.escape(_ALIAS_BLOCK_END) + r"\n?",
                 flags=re.DOTALL,
             )
-            updated_lf = pattern.sub(new_block, existing_lf, count=1)
+            updated_lf = pattern.sub(lambda _m: new_block, existing_lf, count=1)
             if updated_lf != existing_lf:
                 bashrc.write_bytes(updated_lf.encode("utf-8"))
                 alias_added = True
@@ -846,7 +1056,7 @@ def install_termux_shortcut_and_alias(
         sdir.mkdir(parents=True, exist_ok=True)
         shortcut_path = sdir / "PotatoRejoin.sh"
         if explicit_cmd:
-            launch_body = f"{explicit_cmd} \"$@\""
+            launch_body = f"{effective_cmd} \"$@\""
         else:
             launch_body = (
                 "if command -v potato-rejoin >/dev/null 2>&1; then\n"
@@ -883,6 +1093,7 @@ def install_termux_shortcut_and_alias(
     target_bin: Optional[Path] = None
     bin_wrappers: list[str] = []
     shouko_wrapper: Optional[str] = None
+    ez_wrapper: Optional[str] = None
     if create_bin_wrappers:
         target_bin = Path(bin_dir) if bin_dir is not None else _resolve_default_bin_dir()
         if target_bin is not None:
@@ -945,17 +1156,31 @@ def install_termux_shortcut_and_alias(
             os.chmod(shouko_path, 0o755)
             shouko_wrapper = str(shouko_path)
 
+            ez_lines = [
+                shebang,
+                _WRAPPER_MARKER,
+                f'exec {shouko_target_cmd} simple "$@"',
+                "",
+            ]
+            ez_bytes = ("\n".join(ez_lines)).replace("\r\n", "\n").replace("\r", "").encode("utf-8")
+            ez_path = target_bin / "ez"
+            if not ez_path.is_file() or ez_path.read_bytes() != ez_bytes:
+                ez_path.write_bytes(ez_bytes)
+            os.chmod(ez_path, 0o755)
+            ez_wrapper = str(ez_path)
+
     return {
         "ok": True,
         "command": effective_cmd,
         "bashrc_path": str(bashrc) if add_alias else None,
         "alias_added": alias_added,
-        "aliases": aliases_written if alias_added else (["prj", "potato", "shouko"] if add_alias else []),
+        "aliases": aliases_written if alias_added else (["prj", "potato", "shouko", "ez"] if add_alias else []),
         "shortcut_path": str(shortcut_path) if shortcut_path is not None else None,
         "shortcut_created": shortcut_created,
         "bin_dir": str(target_bin) if target_bin is not None else None,
         "bin_wrappers": bin_wrappers,
         "shouko_wrapper": shouko_wrapper,
+        "ez_wrapper": ez_wrapper,
     }
 
 
@@ -1382,6 +1607,7 @@ def run_builtin_wakelock_loop(
                     cli._cmd_run(
                         argparse.Namespace(
                             config=str(config_path),
+                            check_method=None,
                             mock=mock,
                             once=once,
                             no_tui=no_tui,
@@ -1468,6 +1694,48 @@ def _apply_optional_text_edit(current: Optional[str], entered: str) -> Optional[
     return cleaned
 
 
+def _cfg_prefixes_csv(cfg_file: Optional[str], *, default: str = "com.roblox,zam.delt") -> str:
+    if cfg_file:
+        p = Path(cfg_file)
+        if p.is_file():
+            try:
+                loaded = load_config(p)
+                if loaded.package_prefixes:
+                    return ",".join(loaded.package_prefixes)
+            except (OSError, ValueError):
+                pass
+    return default
+
+
+def _warn_watchdog_config_readiness(cli: Any, cfg: PotatoConfig, *, mode_hint: str) -> None:
+    """Print non-blocking warnings when config has 0 enabled accounts or unset env cookies."""
+    enabled_accounts = [acc for acc in cfg.accounts if acc.enabled]
+    if not enabled_accounts:
+        _print(
+            cli,
+            f"[WARN] Config hiện có 0 tài khoản đang bật (enabled=true). {mode_hint}",
+        )
+        return
+    unset_cookie_refs: list[str] = []
+    for acc in enabled_accounts:
+        ref = str(acc.cookie_env_or_ref or "").strip()
+        env_name: Optional[str] = None
+        if ref.startswith("env:"):
+            env_name = ref[4:].strip()
+        elif _ENV_NAME_RE.match(ref) and ref.startswith("ROBLOX_COOKIE"):
+            env_name = ref
+        if env_name and not os.environ.get(env_name, "").strip():
+            unset_cookie_refs.append(f"{acc.id} ({ref})")
+    if unset_cookie_refs:
+        preview = ", ".join(unset_cookie_refs[:3])
+        extra = f" (+{len(unset_cookie_refs) - 3} khác)" if len(unset_cookie_refs) > 3 else ""
+        _print(
+            cli,
+            f"[WARN] {len(unset_cookie_refs)}/{len(enabled_accounts)} tài khoản đang dùng placeholder "
+            f"{preview}{extra} chưa có cookie thật. {mode_hint}",
+        )
+
+
 def _handle_auto_setup(
     cli: Any,
     default_cfg: str,
@@ -1477,32 +1745,102 @@ def _handle_auto_setup(
     default_mock: bool,
 ) -> None:
     out_path = _prompt(cli, "File config đầu ra / Output config path", default_cfg)
-    raw_pid = _prompt(cli, "Place ID mặc định / Default Place ID", str(_DEFAULT_PLACE_ID))
-    try:
-        pid = int(raw_pid)
-    except ValueError:
-        print(f"Invalid Place ID: {raw_pid!r}", file=sys.stderr)
-        return
+    raw_pid = _prompt(cli, "Place ID mặc định hoặc link URL / Default Place ID or URL", str(_DEFAULT_PLACE_ID))
 
-    jmode = _prompt(
-        cli,
-        "Join mode (public/job_id/private_server_link/share_link/auto_hop)",
-        JoinMode.PUBLIC.value,
-    ).lower()
-    allowed_modes = {m.value for m in JoinMode}
-    if jmode not in allowed_modes:
-        print(f"Invalid join mode {jmode!r}; expected one of {sorted(allowed_modes)}", file=sys.stderr)
-        return
-
+    pid = _DEFAULT_PLACE_ID
+    jmode = JoinMode.PUBLIC.value
     url_val: Optional[str] = None
     job_id_val: Optional[str] = None
-    if jmode in (JoinMode.PRIVATE_SERVER_LINK.value, JoinMode.SHARE_LINK.value):
-        url_val = _prompt(cli, "Link VIP hoặc Share Link URL / VIP or Share URL", "") or None
-    elif jmode == JoinMode.JOB_ID.value:
-        job_id_val = _prompt(cli, "Server Job ID (gameInstanceId)", "") or None
-        if not job_id_val:
-            print("Job ID is required when join_mode='job_id'.", file=sys.stderr)
+    auto_detected = False
+
+    try:
+        pid_url = _detect_url_target(cli, raw_pid)
+    except ValueError as exc:
+        print(f"Invalid URL: {exc}", file=sys.stderr)
+        return
+
+    if pid_url is not None:
+        jmode = str(pid_url["join_mode"])
+        if pid_url.get("place_id") is not None:
+            pid = int(pid_url["place_id"])
+        elif jmode == JoinMode.SHARE_LINK.value:
+            pid = 0
+        url_val = pid_url.get("canonical_url")
+        job_id_val = pid_url.get("job_id")
+        auto_detected = True
+        _print(cli, f"  [AUTO] Nhận diện {jmode} từ URL (place_id={pid}).")
+    else:
+        try:
+            pid = int(raw_pid)
+        except ValueError:
+            print(f"Invalid Place ID: {raw_pid!r}", file=sys.stderr)
             return
+
+    if not auto_detected:
+        raw_jmode = _prompt(
+            cli,
+            "Join mode (public/job_id/private_server_link/share_link/auto_hop) hoặc dán URL",
+            JoinMode.PUBLIC.value,
+        )
+        try:
+            mode_url = _detect_url_target(cli, raw_jmode)
+        except ValueError as exc:
+            print(f"Invalid URL: {exc}", file=sys.stderr)
+            return
+        if mode_url is not None:
+            jmode = str(mode_url["join_mode"])
+            if mode_url.get("place_id") is not None and (
+                int(mode_url["place_id"]) > 0 or jmode == JoinMode.SHARE_LINK.value
+            ):
+                if jmode == JoinMode.SHARE_LINK.value and pid != _DEFAULT_PLACE_ID:
+                    pass
+                else:
+                    pid = int(mode_url["place_id"])
+            url_val = mode_url.get("canonical_url")
+            job_id_val = mode_url.get("job_id")
+            _print(cli, f"  [AUTO] Nhận diện {jmode} từ URL (place_id={pid}).")
+        else:
+            jmode = raw_jmode.strip().lower()
+            allowed_modes = {m.value for m in JoinMode}
+            if jmode not in allowed_modes:
+                print(
+                    f"Invalid join mode {jmode!r}; expected one of {sorted(allowed_modes)}",
+                    file=sys.stderr,
+                )
+                return
+            if jmode in (JoinMode.PRIVATE_SERVER_LINK.value, JoinMode.SHARE_LINK.value):
+                entered_url = _prompt(cli, "Link VIP hoặc Share Link URL / VIP or Share URL", "") or ""
+                if entered_url.strip():
+                    try:
+                        det_url = _detect_url_target(cli, entered_url)
+                    except ValueError as exc:
+                        print(f"Invalid URL: {exc}", file=sys.stderr)
+                        return
+                    if det_url is not None:
+                        jmode = str(det_url["join_mode"])
+                        if jmode == JoinMode.SHARE_LINK.value:
+                            if pid == _DEFAULT_PLACE_ID:
+                                pid = 0
+                            url_val = det_url.get("canonical_url")
+                        elif jmode == JoinMode.PRIVATE_SERVER_LINK.value:
+                            if det_url.get("place_id"):
+                                pid = int(det_url["place_id"])
+                            url_val = det_url.get("canonical_url")
+                        elif jmode == JoinMode.JOB_ID.value:
+                            if det_url.get("place_id"):
+                                pid = int(det_url["place_id"])
+                            job_id_val = det_url.get("job_id")
+                            url_val = None
+                        else:
+                            pid = int(det_url["place_id"])
+                            url_val = None
+                    else:
+                        url_val = entered_url.strip()
+            elif jmode == JoinMode.JOB_ID.value:
+                job_id_val = _prompt(cli, "Server Job ID (gameInstanceId)", "") or None
+                if not job_id_val:
+                    print("Job ID is required when join_mode='job_id'.", file=sys.stderr)
+                    return
 
     extract_cookies = False
     if _is_interactive_stdin():
@@ -1622,6 +1960,8 @@ def _handle_doctor_and_scan(
     default_serial: Optional[str],
     default_rish: Optional[str],
     default_mock: bool,
+    *,
+    default_cfg: Optional[str] = None,
 ) -> None:
     cli._cmd_doctor(
         argparse.Namespace(
@@ -1639,7 +1979,7 @@ def _handle_doctor_and_scan(
                 ),
                 adb_serial=default_serial,
                 rish_path=default_rish,
-                prefix="com.roblox",
+                prefix=_cfg_prefixes_csv(default_cfg),
             )
         )
 
@@ -1652,8 +1992,11 @@ def _handle_run_watchdog(
     default_rish: Optional[str],
     default_mock: bool,
 ) -> None:
+    create_backend_fn = getattr(cli, "create_backend", create_backend)
     cfg_file = _prompt(cli, "Đường dẫn config.json / Config path", default_cfg)
     cfg_target = Path(cfg_file)
+    created_probe: Any = None
+    loaded_cfg: Optional[PotatoConfig] = None
     if not cfg_target.is_file():
         create_ans = _prompt(
             cli,
@@ -1667,7 +2010,7 @@ def _handle_run_watchdog(
             created_via = "default_example_config"
             if default_mock or (default_backend and default_backend != BackendMode.AUTO.value):
                 b_mode = BackendMode.MOCK if default_mock else default_backend
-                b_inst = create_backend(
+                b_inst = create_backend_fn(
                     b_mode,
                     adb_serial=default_serial,
                     rish_path=default_rish,
@@ -1683,8 +2026,9 @@ def _handle_run_watchdog(
                     rish_path=default_rish,
                     probe=True,
                 )
+                created_probe = probe
                 if probe.recommended_mode != BackendMode.MOCK.value:
-                    b_inst = create_backend(
+                    b_inst = create_backend_fn(
                         probe.recommended_mode,
                         adb_serial=default_serial,
                         rish_path=default_rish,
@@ -1697,18 +2041,40 @@ def _handle_run_watchdog(
                 else:
                     new_cfg = cli.default_example_config()
             saved_cfg = save_config(new_cfg, cfg_target)
+            loaded_cfg = new_cfg
             _print(cli, f"Đã tạo config ({created_via}) tại / Created config at: {saved_cfg}")
         except (OSError, ValueError, BackendUnavailableError) as exc:
             print(f"Failed creating config {cfg_file}: {exc}", file=sys.stderr)
             return
+    else:
+        try:
+            loaded_cfg = load_config(cfg_target)
+        except (OSError, ValueError):
+            loaded_cfg = None
+
+    if loaded_cfg is not None:
+        _warn_watchdog_config_readiness(
+            cli,
+            loaded_cfg,
+            mode_hint="Dùng [12]/[q] Cài nhanh hoặc [5] Quản lý Cookie để bổ sung.",
+        )
+
+    adb_unavailable_on_termux = bool(
+        loaded_cfg is not None
+        and loaded_cfg.backend_mode == BackendMode.ADB
+        and _is_termux_shell_env()
+        and shutil.which("adb") is None
+    )
 
     run_mock = default_mock
+    env_report: Any = created_probe
     if not run_mock and (not default_backend or default_backend == BackendMode.AUTO.value):
-        env_report = cli.detect_environment(
-            adb_serial=default_serial,
-            rish_path=default_rish,
-            probe=True,
-        )
+        if env_report is None:
+            env_report = cli.detect_environment(
+                adb_serial=default_serial,
+                rish_path=default_rish,
+                probe=True,
+            )
         if env_report.recommended_mode == BackendMode.MOCK.value:
             _print(
                 cli,
@@ -1723,15 +2089,26 @@ def _handle_run_watchdog(
             if mock_ans in ("", "y", "yes"):
                 run_mock = True
 
+    eff_backend = default_backend
+    if not run_mock and not eff_backend and adb_unavailable_on_termux:
+        rec_mode = getattr(env_report, "recommended_mode", None) if env_report is not None else None
+        if rec_mode and rec_mode not in (BackendMode.ADB.value, BackendMode.MOCK.value):
+            eff_backend = str(rec_mode)
+            _print(
+                cli,
+                f"[INFO] Config dùng backend 'adb' nhưng Termux không có adb; chuyển sang backend '{eff_backend}'.",
+            )
+
     cli._cmd_run(
         argparse.Namespace(
             config=cfg_file,
+            check_method=None,
             mock=run_mock,
             once=False,
             no_tui=False,
             no_dashboard=False,
             open_browser=False,
-            backend=default_backend,
+            backend=eff_backend,
             adb_serial=default_serial,
             rish_path=default_rish,
         )
@@ -2323,49 +2700,96 @@ def _menu_account_manager(
                 ),
                 default=existing.enabled if existing else True,
             )
-            jmode_raw = _prompt(
+            jmode_input = _prompt(
                 cli,
-                "Join mode (public/job_id/private_server_link/share_link/auto_hop)",
+                "Join mode (public/job_id/private_server_link/share_link/auto_hop) hoặc dán URL",
                 existing.join_mode.value if existing else JoinMode.PUBLIC.value,
-            ).lower()
-            jmode = JoinMode(jmode_raw)
-
+            )
             job_id: Optional[str] = None
             ps_code: Optional[str] = None
             share_code: Optional[str] = None
-            if jmode == JoinMode.PRIVATE_SERVER_LINK:
-                vip_in = _prompt(
-                    cli,
-                    "VIP Server URL hoặc linkCode / VIP URL or code",
-                    (existing.private_server_code or "") if existing else "",
-                )
-                parsed_pid, ps_code = parse_private_server_input(vip_in)
-                pid_default = (
-                    parsed_pid
-                    if parsed_pid
-                    else (existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID)
-                )
-                place_id = int(_prompt(cli, "Place ID", str(pid_default)))
-            elif jmode == JoinMode.SHARE_LINK:
-                share_in = _prompt(
-                    cli,
-                    "Share Link URL hoặc code / Share URL or code",
-                    (existing.share_code or "") if existing else "",
-                )
-                share_code, _ = parse_share_link_input(share_in)
-                pid_default = existing.place_id if existing else 0
-                place_id = int(_prompt(cli, "Place ID (0=tự nhận từ link)", str(pid_default)))
-            elif jmode == JoinMode.JOB_ID:
-                pid_default = existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID
-                place_id = int(_prompt(cli, "Place ID", str(pid_default)))
-                job_id = _prompt(
-                    cli,
-                    "Job ID (gameInstanceId)",
-                    (existing.job_id or "") if existing else "",
-                ).strip()
+            mode_url = _detect_url_target(cli, jmode_input)
+            if mode_url is not None:
+                jmode = JoinMode(str(mode_url["join_mode"]))
+                ps_code = mode_url.get("private_server_code")
+                share_code = mode_url.get("share_code")
+                job_id = mode_url.get("job_id")
+                det_pid = mode_url.get("place_id")
+                if jmode == JoinMode.SHARE_LINK:
+                    place_id = existing.place_id if existing else 0
+                elif det_pid and int(det_pid) > 0:
+                    place_id = int(det_pid)
+                else:
+                    pid_default = existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID
+                    place_id = int(_prompt(cli, "Place ID", str(pid_default)))
+                _print(cli, f"  [AUTO] Nhận diện {jmode.value} từ URL (place_id={place_id}).")
             else:
-                pid_default = existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID
-                place_id = int(_prompt(cli, "Place ID", str(pid_default)))
+                jmode = JoinMode(jmode_input.strip().lower())
+                if jmode == JoinMode.PRIVATE_SERVER_LINK:
+                    vip_in = _prompt(
+                        cli,
+                        "VIP Server URL hoặc linkCode / VIP URL or code",
+                        (existing.private_server_code or "") if existing else "",
+                    )
+                    vip_url = _detect_url_target(cli, vip_in)
+                    if vip_url is not None and vip_url["join_mode"] == JoinMode.SHARE_LINK.value:
+                        jmode = JoinMode.SHARE_LINK
+                        share_code = vip_url["share_code"]
+                        pid_default = existing.place_id if existing else 0
+                        place_id = int(_prompt(cli, "Place ID (0=tự nhận từ link)", str(pid_default)))
+                    elif vip_url is not None and vip_url["join_mode"] == JoinMode.PUBLIC.value:
+                        jmode = JoinMode.PUBLIC
+                        place_id = int(vip_url["place_id"])
+                    elif vip_url is not None and vip_url["join_mode"] == JoinMode.PRIVATE_SERVER_LINK.value:
+                        parsed_pid = vip_url.get("place_id")
+                        ps_code = vip_url["private_server_code"]
+                        pid_default = (
+                            parsed_pid
+                            if parsed_pid
+                            else (existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID)
+                        )
+                        place_id = int(_prompt(cli, "Place ID", str(pid_default)))
+                    else:
+                        parsed_pid, ps_code = parse_private_server_input(vip_in)
+                        pid_default = (
+                            parsed_pid
+                            if parsed_pid
+                            else (existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID)
+                        )
+                        place_id = int(_prompt(cli, "Place ID", str(pid_default)))
+                elif jmode == JoinMode.SHARE_LINK:
+                    share_in = _prompt(
+                        cli,
+                        "Share Link URL hoặc code / Share URL or code",
+                        (existing.share_code or "") if existing else "",
+                    )
+                    sh_url = _detect_url_target(cli, share_in)
+                    if sh_url is not None and sh_url["join_mode"] == JoinMode.SHARE_LINK.value:
+                        share_code = sh_url["share_code"]
+                    else:
+                        share_code, _ = parse_share_link_input(share_in)
+                    pid_default = existing.place_id if existing else 0
+                    place_id = int(_prompt(cli, "Place ID (0=tự nhận từ link)", str(pid_default)))
+                elif jmode == JoinMode.JOB_ID:
+                    pid_default = existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID
+                    place_id = int(_prompt(cli, "Place ID", str(pid_default)))
+                    job_id = _prompt(
+                        cli,
+                        "Job ID (gameInstanceId)",
+                        (existing.job_id or "") if existing else "",
+                    ).strip()
+                else:
+                    pid_default = existing.place_id if existing and existing.place_id > 0 else _DEFAULT_PLACE_ID
+                    raw_pid_in = _prompt(cli, "Place ID", str(pid_default))
+                    pid_url = _detect_url_target(cli, raw_pid_in)
+                    if pid_url is not None:
+                        jmode = JoinMode(str(pid_url["join_mode"]))
+                        ps_code = pid_url.get("private_server_code")
+                        share_code = pid_url.get("share_code")
+                        job_id = pid_url.get("job_id")
+                        place_id = int(pid_url["place_id"]) if pid_url.get("place_id") else (0 if jmode == JoinMode.SHARE_LINK else pid_default)
+                    else:
+                        place_id = int(raw_pid_in)
         except ValueError as exc:
             print(f"Invalid account field: {exc}", file=sys.stderr)
             return
@@ -2486,31 +2910,73 @@ def _menu_account_manager(
             return
 
         try:
-            jmode_raw = _prompt(
+            jmode_input = _prompt(
                 cli,
-                "Join mode mới (public/job_id/private_server_link/share_link/auto_hop)",
+                "Join mode mới (public/job_id/private_server_link/share_link/auto_hop) hoặc dán URL",
                 JoinMode.PUBLIC.value,
-            ).lower()
-            jmode = JoinMode(jmode_raw)
-
+            )
             new_job_id: Optional[str] = None
             new_ps_code: Optional[str] = None
             new_share_code: Optional[str] = None
-            if jmode == JoinMode.PRIVATE_SERVER_LINK:
-                vip_in = _prompt(cli, "VIP Server URL hoặc linkCode / VIP URL or code", "")
-                parsed_pid, new_ps_code = parse_private_server_input(vip_in)
-                new_pid = int(
-                    _prompt(cli, "Place ID", str(parsed_pid if parsed_pid else _DEFAULT_PLACE_ID))
-                )
-            elif jmode == JoinMode.SHARE_LINK:
-                share_in = _prompt(cli, "Share Link URL hoặc code / Share URL or code", "")
-                new_share_code, _ = parse_share_link_input(share_in)
-                new_pid = int(_prompt(cli, "Place ID (0=tự nhận từ link)", "0"))
-            elif jmode == JoinMode.JOB_ID:
-                new_pid = int(_prompt(cli, "Place ID", str(_DEFAULT_PLACE_ID)))
-                new_job_id = _prompt(cli, "Job ID (gameInstanceId)", "").strip()
+            mode_url = _detect_url_target(cli, jmode_input)
+            if mode_url is not None:
+                jmode = JoinMode(str(mode_url["join_mode"]))
+                new_ps_code = mode_url.get("private_server_code")
+                new_share_code = mode_url.get("share_code")
+                new_job_id = mode_url.get("job_id")
+                det_pid = mode_url.get("place_id")
+                if jmode == JoinMode.SHARE_LINK:
+                    new_pid = 0
+                elif det_pid and int(det_pid) > 0:
+                    new_pid = int(det_pid)
+                else:
+                    new_pid = int(_prompt(cli, "Place ID", str(_DEFAULT_PLACE_ID)))
+                _print(cli, f"  [AUTO] Nhận diện {jmode.value} từ URL (place_id={new_pid}).")
             else:
-                new_pid = int(_prompt(cli, "Place ID mới / New Place ID", str(_DEFAULT_PLACE_ID)))
+                jmode = JoinMode(jmode_input.strip().lower())
+                if jmode == JoinMode.PRIVATE_SERVER_LINK:
+                    vip_in = _prompt(cli, "VIP Server URL hoặc linkCode / VIP URL or code", "")
+                    vip_url = _detect_url_target(cli, vip_in)
+                    if vip_url is not None and vip_url["join_mode"] == JoinMode.SHARE_LINK.value:
+                        jmode = JoinMode.SHARE_LINK
+                        new_share_code = vip_url["share_code"]
+                        new_pid = int(_prompt(cli, "Place ID (0=tự nhận từ link)", "0"))
+                    elif vip_url is not None and vip_url["join_mode"] == JoinMode.PUBLIC.value:
+                        jmode = JoinMode.PUBLIC
+                        new_pid = int(vip_url["place_id"])
+                    elif vip_url is not None and vip_url["join_mode"] == JoinMode.PRIVATE_SERVER_LINK.value:
+                        parsed_pid = vip_url.get("place_id")
+                        new_ps_code = vip_url["private_server_code"]
+                        new_pid = int(
+                            _prompt(cli, "Place ID", str(parsed_pid if parsed_pid else _DEFAULT_PLACE_ID))
+                        )
+                    else:
+                        parsed_pid, new_ps_code = parse_private_server_input(vip_in)
+                        new_pid = int(
+                            _prompt(cli, "Place ID", str(parsed_pid if parsed_pid else _DEFAULT_PLACE_ID))
+                        )
+                elif jmode == JoinMode.SHARE_LINK:
+                    share_in = _prompt(cli, "Share Link URL hoặc code / Share URL or code", "")
+                    sh_url = _detect_url_target(cli, share_in)
+                    if sh_url is not None and sh_url["join_mode"] == JoinMode.SHARE_LINK.value:
+                        new_share_code = sh_url["share_code"]
+                    else:
+                        new_share_code, _ = parse_share_link_input(share_in)
+                    new_pid = int(_prompt(cli, "Place ID (0=tự nhận từ link)", "0"))
+                elif jmode == JoinMode.JOB_ID:
+                    new_pid = int(_prompt(cli, "Place ID", str(_DEFAULT_PLACE_ID)))
+                    new_job_id = _prompt(cli, "Job ID (gameInstanceId)", "").strip()
+                else:
+                    raw_pid_in = _prompt(cli, "Place ID mới / New Place ID", str(_DEFAULT_PLACE_ID))
+                    pid_url = _detect_url_target(cli, raw_pid_in)
+                    if pid_url is not None:
+                        jmode = JoinMode(str(pid_url["join_mode"]))
+                        new_ps_code = pid_url.get("private_server_code")
+                        new_share_code = pid_url.get("share_code")
+                        new_job_id = pid_url.get("job_id")
+                        new_pid = int(pid_url["place_id"]) if pid_url.get("place_id") else (0 if jmode == JoinMode.SHARE_LINK else _DEFAULT_PLACE_ID)
+                    else:
+                        new_pid = int(raw_pid_in)
         except ValueError as exc:
             print(f"Invalid target value: {exc}", file=sys.stderr)
             return
@@ -2680,7 +3146,7 @@ def _menu_utilities_and_settings(
                 ),
                 adb_serial=default_serial,
                 rish_path=default_rish,
-                prefix="com.roblox",
+                prefix=_cfg_prefixes_csv(default_cfg),
             )
         )
         return
@@ -3159,15 +3625,17 @@ def _menu_termux_background_and_shortcuts(
             return
         _print(
             cli,
-            f"[OK] Alias 'prj' & 'potato' (& 'shouko') -> {res['bashrc_path']} (added={res['alias_added']})",
+            f"[OK] Alias 'prj' & 'potato' (& 'shouko', 'ez') -> {res['bashrc_path']} (added={res['alias_added']})",
         )
         _print(cli, f"[OK] Termux:Widget script  -> {res['shortcut_path']} (chmod 755, LF)")
         wrappers = list(res.get("bin_wrappers") or [])
         if res.get("shouko_wrapper"):
             wrappers.append(str(res["shouko_wrapper"]))
+        if res.get("ez_wrapper"):
+            wrappers.append(str(res["ez_wrapper"]))
         if wrappers:
             _print(cli, f"[OK] Global commands       -> {', '.join(wrappers)} (chmod 755, LF)")
-            _print(cli, "     Type 'prj', 'potato', or 'shouko' anywhere to open the menu!")
+            _print(cli, "     Type 'ez' (simple), 'prj', 'potato', or 'shouko' anywhere!")
         _print(cli, "     Chạy `source ~/.bashrc` hoặc thêm Widget Termux trên màn hình chính.")
         return
 
@@ -3406,14 +3874,18 @@ def _wizard_collect_accounts(
                 print("No Roblox/Clone packages detected for 'auto' cookie sync.", file=sys.stderr)
                 return [], False
             _print(cli, f"[INFO] Đang đồng bộ cookie từ {len(packages)} app Clone...")
-            sync_results = sync_cookies_from_device_clones(
-                backend_inst,
-                packages,
-                auth_client=auth_client,
-                out_dir=cookie_out_dir,
-                verify_api=True,
-                include_raw=False,
-            )
+            try:
+                sync_results = sync_cookies_from_device_clones(
+                    backend_inst,
+                    packages,
+                    auth_client=auth_client,
+                    out_dir=cookie_out_dir,
+                    verify_api=True,
+                    include_raw=False,
+                )
+            except (RootRequiredError, OSError, ValueError) as exc:
+                print(f"Clone cookie sync failed: {exc}", file=sys.stderr)
+                return [], False
             used_auto_sync = True
             break
 
@@ -3597,10 +4069,52 @@ def _wizard_select_game_target(
     _print(cli, "  [4] Share Link (/share?code=...)")
     _print(cli, "  [5] Specific JobId")
 
-    raw_mode = _prompt_optional_with_eof(cli, "Chọn kiểu vào game / Select join mode [1-5]", "1").strip().lower()
+    raw_mode_input = _prompt_optional_with_eof(
+        cli,
+        "Chọn kiểu vào game [1-5] hoặc dán link URL / Select join mode or URL",
+        "1",
+    ).strip()
+
+    direct_url = _detect_url_target(cli, raw_mode_input)
+    if direct_url is not None:
+        d_mode = JoinMode(str(direct_url["join_mode"]))
+        if d_mode == JoinMode.SHARE_LINK:
+            return JoinMode.SHARE_LINK, 0, None, None, direct_url["share_code"]
+        if d_mode == JoinMode.PRIVATE_SERVER_LINK:
+            det_pid = direct_url.get("place_id")
+            if det_pid is None or int(det_pid) <= 0:
+                place_id = int(_prompt_optional_with_eof(cli, "Place ID", str(_DEFAULT_PLACE_ID)))
+            else:
+                place_id = int(det_pid)
+            if place_id <= 0:
+                raise ValueError(f"Place ID must be > 0, got {place_id}")
+            return JoinMode.PRIVATE_SERVER_LINK, place_id, None, direct_url["private_server_code"], None
+        if d_mode == JoinMode.JOB_ID:
+            det_pid = direct_url.get("place_id")
+            place_id = int(det_pid) if (det_pid and int(det_pid) > 0) else int(
+                _prompt_optional_with_eof(cli, "Place ID", str(_DEFAULT_PLACE_ID))
+            )
+            if place_id <= 0:
+                raise ValueError(f"Place ID must be > 0, got {place_id}")
+            return JoinMode.JOB_ID, place_id, direct_url["job_id"], None, None
+        return JoinMode.PUBLIC, int(direct_url["place_id"]), None, None, None
+
+    raw_mode = raw_mode_input.lower()
 
     if raw_mode in ("1", "public"):
-        raw_pid = _prompt_optional_with_eof(cli, "Place ID", str(_DEFAULT_PLACE_ID))
+        raw_pid = _prompt_optional_with_eof(cli, "Place ID hoặc link URL", str(_DEFAULT_PLACE_ID))
+        pid_url = _detect_url_target(cli, raw_pid)
+        if pid_url is not None:
+            d_mode = JoinMode(str(pid_url["join_mode"]))
+            if d_mode == JoinMode.SHARE_LINK:
+                return JoinMode.SHARE_LINK, 0, None, None, pid_url["share_code"]
+            if d_mode == JoinMode.PRIVATE_SERVER_LINK:
+                det_pid = pid_url.get("place_id") or _DEFAULT_PLACE_ID
+                return JoinMode.PRIVATE_SERVER_LINK, int(det_pid), None, pid_url["private_server_code"], None
+            if d_mode == JoinMode.JOB_ID:
+                det_pid = pid_url.get("place_id") or _DEFAULT_PLACE_ID
+                return JoinMode.JOB_ID, int(det_pid), pid_url["job_id"], None, None
+            return JoinMode.PUBLIC, int(pid_url["place_id"]), None, None, None
         place_id = int(raw_pid)
         if place_id <= 0:
             raise ValueError(f"Place ID must be > 0, got {place_id}")
@@ -3608,6 +4122,9 @@ def _wizard_select_game_target(
 
     if raw_mode in ("2", "auto_hop", "autohop", "hop"):
         raw_pid = _prompt_optional_with_eof(cli, "Place ID", str(_DEFAULT_PLACE_ID))
+        pid_url = _detect_url_target(cli, raw_pid)
+        if pid_url is not None and pid_url.get("place_id"):
+            return JoinMode.AUTO_HOP, int(pid_url["place_id"]), None, None, None
         place_id = int(raw_pid)
         if place_id <= 0:
             raise ValueError(f"Place ID must be > 0, got {place_id}")
@@ -3617,11 +4134,24 @@ def _wizard_select_game_target(
         vip_in = _prompt(cli, "Link VIP (SVV) hoặc linkCode / VIP URL or linkCode", "").strip()
         if not vip_in:
             raise ValueError("VIP link or linkCode is required")
-        low_vip = vip_in.lower()
-        if "/share" in low_vip or "share_links" in low_vip:
-            share_code, _ = parse_share_link_input(vip_in)
-            return JoinMode.SHARE_LINK, 0, None, None, share_code
-        parsed_pid, ps_code = parse_private_server_input(vip_in)
+        vip_url = _detect_url_target(cli, vip_in)
+        if vip_url is not None:
+            v_mode = JoinMode(str(vip_url["join_mode"]))
+            if v_mode == JoinMode.SHARE_LINK:
+                return JoinMode.SHARE_LINK, 0, None, None, vip_url["share_code"]
+            if v_mode == JoinMode.PUBLIC:
+                return JoinMode.PUBLIC, int(vip_url["place_id"]), None, None, None
+            if v_mode == JoinMode.JOB_ID:
+                det_pid = vip_url.get("place_id") or _DEFAULT_PLACE_ID
+                return JoinMode.JOB_ID, int(det_pid), vip_url["job_id"], None, None
+            parsed_pid = vip_url.get("place_id")
+            ps_code = str(vip_url["private_server_code"])
+        else:
+            low_vip = vip_in.lower()
+            if "/share" in low_vip or "share_links" in low_vip:
+                share_code, _ = parse_share_link_input(vip_in)
+                return JoinMode.SHARE_LINK, 0, None, None, share_code
+            parsed_pid, ps_code = parse_private_server_input(vip_in)
         if parsed_pid is None or parsed_pid <= 0:
             parsed_pid = _extract_place_id_from_url_query(vip_in)
         if parsed_pid is None or parsed_pid <= 0:
@@ -3637,6 +4167,17 @@ def _wizard_select_game_target(
         share_in = _prompt(cli, "Share Link URL hoặc code / Share URL or code", "").strip()
         if not share_in:
             raise ValueError("Share link URL or code is required")
+        sh_url = _detect_url_target(cli, share_in)
+        if sh_url is not None:
+            if sh_url["join_mode"] == JoinMode.SHARE_LINK.value:
+                return JoinMode.SHARE_LINK, 0, None, None, sh_url["share_code"]
+            if sh_url["join_mode"] == JoinMode.PRIVATE_SERVER_LINK.value:
+                det_pid = sh_url.get("place_id") or int(
+                    _prompt_optional_with_eof(cli, "Place ID", str(_DEFAULT_PLACE_ID))
+                )
+                return JoinMode.PRIVATE_SERVER_LINK, int(det_pid), None, sh_url["private_server_code"], None
+            if sh_url["join_mode"] == JoinMode.PUBLIC.value:
+                return JoinMode.PUBLIC, int(sh_url["place_id"]), None, None, None
         share_code, _ = parse_share_link_input(share_in)
         return JoinMode.SHARE_LINK, 0, None, None, share_code
 
@@ -3695,11 +4236,12 @@ def run_quick_setup_wizard(
     eff_serial = adb_serial or (existing_cfg.adb_serial if existing_cfg else None)
     eff_rish = rish_path or (existing_cfg.rish_path if existing_cfg else None)
 
+    wiz_w = get_responsive_menu_width(max_width=62, min_width=36)
     _print(cli, "")
-    _print(cli, "=" * 54)
-    _print(cli, "  CÀI NHANH KIỂU SHOP / COMMERCIAL QUICK SETUP WIZARD")
-    _print(cli, "  (TK:MK:CK -> Game / SVV -> Deploy Bridge -> Chạy!)")
-    _print(cli, "=" * 54)
+    _print(cli, "=" * wiz_w)
+    _print(cli, _truncate_line("  CÀI NHANH KIỂU SHOP / QUICK SETUP WIZARD", wiz_w))
+    _print(cli, _truncate_line("  (TK:MK:CK -> Game / SVV -> Bridge -> Chạy!)", wiz_w))
+    _print(cli, "=" * wiz_w)
 
     create_backend_fn = getattr(cli, "create_backend", create_backend)
     detect_env_fn = getattr(cli, "detect_environment", None)
@@ -3919,6 +4461,7 @@ def run_quick_setup_wizard(
             cli._cmd_run(
                 argparse.Namespace(
                     config=str(saved_path),
+                    check_method=None,
                     mock=bool(mock or cfg.backend_mode == BackendMode.MOCK),
                     once=False,
                     no_tui=False,
@@ -4136,13 +4679,40 @@ def _parse_shouko_game_input(
             raise ValueError(f"Place ID must be > 0, got {pid}")
         return JoinMode.PUBLIC, pid, None, None, None
 
+    detected_url = _detect_url_target(cli, text)
+    if detected_url is not None:
+        d_mode = JoinMode(str(detected_url["join_mode"]))
+        if d_mode == JoinMode.SHARE_LINK:
+            pid = existing.place_id if (existing and existing.place_id > 0) else 0
+            return JoinMode.SHARE_LINK, pid, None, None, detected_url["share_code"]
+        if d_mode == JoinMode.PRIVATE_SERVER_LINK:
+            parsed_pid = detected_url.get("place_id")
+            pid = int(parsed_pid) if (parsed_pid and int(parsed_pid) > 0) else 0
+            if pid <= 0 and existing is not None and existing.place_id > 0:
+                pid = existing.place_id
+            if pid <= 0:
+                pid = int(_prompt(cli, "Place ID", str(_DEFAULT_PLACE_ID)))
+            if pid <= 0:
+                raise ValueError(f"Place ID must be > 0, got {pid}")
+            return JoinMode.PRIVATE_SERVER_LINK, pid, None, detected_url["private_server_code"], None
+        if d_mode == JoinMode.JOB_ID:
+            parsed_pid = detected_url.get("place_id")
+            default_pid = existing.place_id if (existing and existing.place_id > 0) else _DEFAULT_PLACE_ID
+            pid = int(parsed_pid) if (parsed_pid and int(parsed_pid) > 0) else int(
+                _prompt(cli, "Place ID for JobId", str(default_pid))
+            )
+            if pid <= 0:
+                raise ValueError(f"Place ID must be > 0, got {pid}")
+            return JoinMode.JOB_ID, pid, detected_url["job_id"], None, None
+        return JoinMode.PUBLIC, int(detected_url["place_id"]), None, None, None
+
     low = text.lower()
     if "/share" in low or "share_links" in low:
         share_code, _ = parse_share_link_input(text)
         pid = existing.place_id if (existing and existing.place_id > 0) else 0
         return JoinMode.SHARE_LINK, pid, None, None, share_code
 
-    if "privateserverlinkcode=" in low or "linkcode=" in low or "/games/" in low:
+    if "privateserverlinkcode=" in low or "linkcode=" in low:
         parsed_pid, ps_code = parse_private_server_input(text)
         pid = parsed_pid if (parsed_pid and parsed_pid > 0) else (_extract_place_id_from_url_query(text) or 0)
         if pid <= 0 and existing is not None and existing.place_id > 0:
@@ -4332,27 +4902,39 @@ def _shouko_start_auto_rejoin(
                 "Hãy dùng [3] Shop Quick Setup hoặc [8] Login via cookie để nạp cookie thật.",
             )
 
-    cur_dur = str(cfg.run_duration_minutes) if cfg.run_duration_minutes is not None else "0"
+    prev_duration = cfg.run_duration_minutes
+    cur_dur = str(prev_duration) if prev_duration is not None else "0"
     raw_dur = _prompt(
         cli,
         "Check / run duration in minutes (0/Enter = 24/7)",
         cur_dur,
     )
     try:
-        cfg.run_duration_minutes = _parse_shouko_duration_minutes(raw_dur)
+        new_duration = _parse_shouko_duration_minutes(raw_dur)
     except ValueError as exc:
         print(f"Invalid run duration: {exc}", file=sys.stderr)
         return
 
-    if _save_config_or_print(cli, cfg, str(cfg_target)) is None:
-        return
+    if new_duration != prev_duration:
+        cfg.run_duration_minutes = new_duration
+        if _save_config_or_print(cli, cfg, str(cfg_target)) is None:
+            return
 
     mode_label = "24/7 (continuous)" if cfg.run_duration_minutes is None else f"{cfg.run_duration_minutes} min"
     _print(cli, f"[OK] Run duration set to {mode_label}; starting WatchdogEngine...")
 
+    adb_unavailable_on_termux = (
+        cfg.backend_mode == BackendMode.ADB
+        and _is_termux_shell_env()
+        and shutil.which("adb") is None
+    )
+    eff_check_backend = default_backend
+    if not eff_check_backend and cfg.backend_mode != BackendMode.AUTO and not adb_unavailable_on_termux:
+        eff_check_backend = cfg.backend_mode.value
+
     run_mock = _resolve_should_run_mock(
         cli,
-        default_backend,
+        eff_check_backend,
         default_serial,
         default_rish,
         default_mock or cfg.backend_mode == BackendMode.MOCK,
@@ -4362,9 +4944,7 @@ def _shouko_start_auto_rejoin(
     if (
         not run_mock
         and not eff_backend
-        and cfg.backend_mode == BackendMode.ADB
-        and _is_termux_shell_env()
-        and shutil.which("adb") is None
+        and adb_unavailable_on_termux
     ):
         resolved_b, _ = _resolve_menu_backend(
             cli,
@@ -5341,8 +5921,8 @@ def _shouko_android_id(
 
     try:
         res = set_android_id(backend_inst, new_id=target_id)
-    except ValueError as exc:
-        print(f"Invalid Android ID: {exc}", file=sys.stderr)
+    except (ValueError, RuntimeError) as exc:
+        print(f"set-android-id failed: {exc}", file=sys.stderr)
         return
 
     if res.get("ok"):
@@ -5397,7 +5977,7 @@ def _shouko_fix_login_cookie(
     for pkg in picked:
         try:
             res = fix_login_cookie(pkg, cookie=cookie_arg, backend=backend_inst)
-        except (RootRequiredError, RuntimeError, ValueError) as exc:
+        except (RootRequiredError, FileNotFoundError, RuntimeError, ValueError) as exc:
             print(f"  [FAIL] {pkg}: {exc}", file=sys.stderr)
             continue
         mark = "OK" if res.get("ok") else "FAIL"
@@ -5475,14 +6055,18 @@ def _shouko_export_cookies(
         else None
     )
     out_dir = cfg_path.resolve().parent / ".cookies"
-    results = sync_cookies_from_device_clones(
-        backend_inst,
-        picked,
-        auth_client=auth_client,
-        out_dir=out_dir,
-        verify_api=verify_api,
-        include_raw=bool(export_txt),
-    )
+    try:
+        results = sync_cookies_from_device_clones(
+            backend_inst,
+            picked,
+            auth_client=auth_client,
+            out_dir=out_dir,
+            verify_api=verify_api,
+            include_raw=bool(export_txt),
+        )
+    except (RootRequiredError, OSError, ValueError) as exc:
+        print(f"Export cookies failed: {exc}", file=sys.stderr)
+        return
 
     exported_lines: list[str] = []
     ok_rows = 0
@@ -5587,15 +6171,9 @@ def _shouko_edit_package_prefix(
         "Package prefixes (phân cách dấu phẩy, vd com.roblox,zam.delt)",
         ",".join(cfg.package_prefixes),
     )
-    parsed: list[str] = []
-    seen: set[str] = set()
-    for seg in raw_in.split(","):
-        cleaned = seg.strip()
-        if not cleaned:
-            continue
-        if cleaned not in seen:
-            seen.add(cleaned)
-            parsed.append(cleaned)
+    parsed, typo_hint = _split_prefixes(cli, raw_in, default=())
+    if typo_hint:
+        _print(cli, f"[INFO] {typo_hint}")
 
     if not parsed:
         print("At least one non-empty package prefix is required.", file=sys.stderr)
@@ -5754,27 +6332,34 @@ def _build_shouko_status_header(
     backend_override: Optional[str] = None,
     cli_mod: Any = None,
     use_color: bool = False,
+    env_report: Any = None,
+    magisk_warning: Any = _UNSET_ARG,
+    width: Optional[int] = None,
+    root_confirmed: Optional[bool] = None,
+    config_cache: Optional[dict[str, Any]] = None,
 ) -> list[str]:
     cli = _resolve_cli(cli_mod)
-    width = get_responsive_menu_width(max_width=64, min_width=36)
+    if width is None:
+        width = get_responsive_menu_width(max_width=64, min_width=36)
     border = "=" * width
 
     cfg_p = Path(config_path)
-    cfg: Optional[PotatoConfig] = None
-    cfg_error: Optional[str] = None
-    if cfg_p.is_file():
-        try:
-            cfg = load_config(cfg_p)
-        except (OSError, ValueError) as exc:
-            cfg_error = str(exc)
+    cfg, cfg_error = _load_config_for_header(cfg_p, config_cache)
 
-    env_report: Any = None
-    detect_fn = getattr(cli, "detect_environment", None)
-    if callable(detect_fn):
-        try:
-            env_report = detect_fn(probe=False)
-        except Exception:
-            env_report = None
+    if env_report is None:
+        detect_fn = getattr(cli, "detect_environment", None)
+        if callable(detect_fn):
+            try:
+                env_report = detect_fn(probe=False)
+            except Exception:
+                env_report = None
+
+    probe_root_ok = bool(root_confirmed)
+    if magisk_warning is not _UNSET_ARG:
+        magisk_warn = magisk_warning
+    else:
+        magisk_warn, probed_root = _resolve_magisk_probe(env_report, probed=False)
+        probe_root_ok = probe_root_ok or probed_root
 
     if mock:
         backend_label = "mock (simulation)"
@@ -5784,12 +6369,15 @@ def _build_shouko_status_header(
         backend_label = f"{cfg.backend_mode.value} (config)"
     elif env_report is not None:
         rec = getattr(env_report, "recommended_mode", "auto")
+        if probe_root_ok and not getattr(env_report, "root_available", False):
+            rec = BackendMode.ROOT.value
         backend_label = f"{rec} (Termux)" if getattr(env_report, "is_termux", False) else f"{rec} (auto)"
     else:
         backend_label = "auto"
 
     root_flag = bool(
-        (env_report is not None and getattr(env_report, "root_available", False))
+        probe_root_ok
+        or (env_report is not None and getattr(env_report, "root_available", False))
         or (cfg is not None and cfg.backend_mode == BackendMode.ROOT)
         or backend_label.startswith("root ")
     )
@@ -5821,7 +6409,6 @@ def _build_shouko_status_header(
         _truncate_line(f"  Accounts               : {acc_text}", width),
     ]
 
-    magisk_warn = detect_magisk_permission_warning(env_report, probed=False)
     warn_lines = _wrap_warning_lines(magisk_warn, width) if magisk_warn else []
 
     if not use_color:
@@ -5881,9 +6468,13 @@ def run_shouko_menu(
         default_rish = rish_path
 
     cli = _resolve_cli(cli_mod)
+    env_cache: dict[str, Any] = {}
+    cfg_cache: dict[str, Any] = {}
 
     while True:
         color_on = _menu_color_active()
+        width = get_responsive_menu_width(max_width=64, min_width=36)
+        env_report, magisk_warn, root_confirmed = _get_cached_menu_env(cli, env_cache)
         _print(cli, "")
         for hline in _build_shouko_status_header(
             default_cfg,
@@ -5891,6 +6482,11 @@ def run_shouko_menu(
             backend_override=default_backend,
             cli_mod=cli,
             use_color=color_on,
+            env_report=env_report,
+            magisk_warning=magisk_warn,
+            width=width,
+            root_confirmed=root_confirmed,
+            config_cache=cfg_cache,
         ):
             _print(cli, hline)
 
@@ -5920,6 +6516,7 @@ def run_shouko_menu(
                 ("[20]", "Exit (or [0])", _ANSI_RED, False),
             ],
             use_color=color_on,
+            max_width=width,
         )
 
         try:
@@ -5962,6 +6559,7 @@ def run_shouko_menu(
                     mock=default_mock,
                     cli_mod=cli,
                 )
+                env_cache.clear()
             elif low == "4":
                 _handle_deploy_bridge(
                     cli,
@@ -6021,6 +6619,7 @@ def run_shouko_menu(
                             mock=is_mock_backend,
                         )
                     )
+                env_cache.clear()
             elif low == "7":
                 menu_discord_configurator(default_cfg, cli_mod=cli)
             elif low == "8":
@@ -6103,6 +6702,8 @@ def run_shouko_menu(
                     default_rish,
                     default_mock,
                 )
+                env_cache.clear()
+                cfg_cache.clear()
             else:
                 _print(cli, f"Lựa chọn không hợp lệ / Invalid selection: {choice!r}")
         except (EOFError, KeyboardInterrupt):
@@ -6111,26 +6712,1092 @@ def run_shouko_menu(
             return 0
 
 
+def _has_no_su_program_note(report: Any) -> bool:
+    if report is None:
+        return False
+    notes = getattr(report, "notes", None) or ()
+    return any("no su program found" in str(n).lower() for n in notes)
+
+
+def _simple_parse_target_input(
+    cli: Any,
+    raw: str,
+    *,
+    existing: Optional[AccountProfile] = None,
+) -> tuple[JoinMode, int, Optional[str], Optional[str], Optional[str]]:
+    """Parse 1-step game target (PlaceId / Share URL / VIP URL / /games/<id> / placeId:jobId)."""
+    text = raw.strip()
+    if not text:
+        if existing is not None:
+            return (
+                existing.join_mode,
+                existing.place_id,
+                existing.job_id,
+                existing.private_server_code,
+                existing.share_code,
+            )
+        return JoinMode.PUBLIC, _DEFAULT_PLACE_ID, None, None, None
+
+    detected = _detect_url_target(cli, text)
+    if detected is not None:
+        d_mode = JoinMode(str(detected["join_mode"]))
+        if d_mode == JoinMode.SHARE_LINK:
+            return JoinMode.SHARE_LINK, 0, None, None, str(detected["share_code"])
+        if d_mode == JoinMode.PRIVATE_SERVER_LINK:
+            det_pid = detected.get("place_id")
+            if det_pid and int(det_pid) > 0:
+                pid = int(det_pid)
+            elif existing is not None and existing.place_id > 0:
+                pid = existing.place_id
+            else:
+                pid = int(_prompt(cli, "Place ID cho link VIP", str(_DEFAULT_PLACE_ID)))
+            if pid <= 0:
+                raise ValueError(f"Place ID must be > 0, got {pid}")
+            return JoinMode.PRIVATE_SERVER_LINK, pid, None, str(detected["private_server_code"]), None
+        if d_mode == JoinMode.JOB_ID:
+            det_pid = detected.get("place_id")
+            pid = (
+                int(det_pid)
+                if (det_pid and int(det_pid) > 0)
+                else (
+                    existing.place_id
+                    if (existing is not None and existing.place_id > 0)
+                    else int(_prompt(cli, "Place ID cho JobId", str(_DEFAULT_PLACE_ID)))
+                )
+            )
+            if pid <= 0:
+                raise ValueError(f"Place ID must be > 0, got {pid}")
+            return JoinMode.JOB_ID, pid, str(detected["job_id"]), None, None
+        return JoinMode.PUBLIC, int(detected["place_id"]), None, None, None
+
+    if re.fullmatch(r"[+-]?\d+", text):
+        pid = int(text)
+        if pid <= 0:
+            raise ValueError(f"Place ID must be > 0, got {pid}")
+        return JoinMode.PUBLIC, pid, None, None, None
+
+    if ":" in text and "://" not in text:
+        head, tail = text.split(":", 1)
+        if re.fullmatch(r"[+-]?\d+", head.strip()) and tail.strip():
+            pid = int(head.strip())
+            if pid <= 0:
+                raise ValueError(f"Place ID must be > 0, got {pid}")
+            return JoinMode.JOB_ID, pid, tail.strip(), None, None
+
+    return _parse_shouko_game_input(text, cli, existing=existing)
+
+
+def _simple_deploy_bridge_auto(
+    cli: Any,
+    cfg: PotatoConfig,
+    discovered: Sequence[Mapping[str, Any]],
+    backend_inst: Optional[PrivilegeBackend],
+    *,
+    black_screen: bool = False,
+    fps_cap: int = 0,
+    width: int = 44,
+) -> None:
+    autoexec_dirs = list(dict.fromkeys(str(d["autoexec"]) for d in discovered if d.get("autoexec")))
+    if not autoexec_dirs:
+        _print(cli, _truncate_line("[INFO] Chưa thấy thư mục Autoexecute (mở Delta 1 lần rồi cài mục 5).", width))
+        return
+    host = "127.0.0.1" if cfg.server.host in ("0.0.0.0", "::", "") else cfg.server.host
+    endpoint = f"http://{host}:{cfg.server.port}"
+    source_luau = default_bridge_source_path()
+    template_arg: Optional[Path] = source_luau if source_luau.is_file() else None
+    try:
+        rows = deploy_lua_bridge(
+            template_arg,
+            autoexec_dirs,
+            backend=backend_inst,
+            also_write_lua_ext=True,
+            dry_run=False,
+            http_endpoint=endpoint,
+            auth_token=cfg.server.auth_token or "",
+            fps_cap=fps_cap,
+            black_screen=black_screen,
+        )
+        ok_n = sum(1 for r in rows if r.get("ok"))
+        _print(cli, _truncate_line(f"[OK] Lua Bridge: {ok_n}/{len(rows)} file -> Autoexecute", width))
+        for r in rows:
+            if not r.get("ok"):
+                _print(cli, _truncate_line(f"  [WARN] {r.get('path')}: {r.get('error') or 'failed'}", width))
+    except Exception as exc:
+        _print(cli, _truncate_line(f"[WARN] Bỏ qua Lua Bridge: {exc}", width))
+
+
+def _simple_launch_watchdog(
+    cli: Any,
+    cfg: PotatoConfig,
+    cfg_path: Path,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    _warn_watchdog_config_readiness(
+        cli,
+        cfg,
+        mode_hint="Dùng [5] Cookie & Lua Bridge nếu cần nạp cookie.",
+    )
+    adb_unavailable_on_termux = (
+        cfg.backend_mode == BackendMode.ADB
+        and _is_termux_shell_env()
+        and shutil.which("adb") is None
+    )
+    eff_check_backend = default_backend
+    if not eff_check_backend and cfg.backend_mode != BackendMode.AUTO and not adb_unavailable_on_termux:
+        eff_check_backend = cfg.backend_mode.value
+
+    run_mock = _resolve_should_run_mock(
+        cli,
+        eff_check_backend,
+        default_serial,
+        default_rish,
+        default_mock or cfg.backend_mode == BackendMode.MOCK,
+    )
+    eff_backend = default_backend
+    if not run_mock and not eff_backend and adb_unavailable_on_termux:
+        resolved_b, _ = _resolve_menu_backend(
+            cli,
+            cfg,
+            default_backend,
+            default_serial,
+            default_rish,
+            default_mock,
+            probe_env=True,
+        )
+        if resolved_b is not None:
+            eff_backend = resolved_b.name
+            _print(cli, f"[INFO] Chuyển backend 'adb' -> '{eff_backend}' (Termux không có adb).")
+
+    cli._cmd_run(
+        argparse.Namespace(
+            config=str(cfg_path),
+            check_method=None,
+            mock=run_mock,
+            once=False,
+            no_tui=False,
+            no_dashboard=False,
+            open_browser=False,
+            backend=eff_backend,
+            adb_serial=default_serial or cfg.adb_serial,
+            rish_path=default_rish or cfg.rish_path,
+        )
+    )
+
+
+def _simple_one_step_setup_and_run(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+    *,
+    initial_target: Optional[str] = None,
+) -> None:
+    """Minimalist 1-step wizard: auto-scan clones -> 1 target paste -> optional cookie/black-screen -> deploy & run."""
+    width = get_responsive_menu_width(max_width=62, min_width=32)
+    cfg_path = Path(default_cfg)
+    existing_cfg: Optional[PotatoConfig] = None
+    if cfg_path.is_file():
+        try:
+            existing_cfg = load_config(cfg_path)
+        except (OSError, ValueError):
+            existing_cfg = None
+
+    prefixes = (
+        list(existing_cfg.package_prefixes)
+        if (existing_cfg is not None and existing_cfg.package_prefixes)
+        else ["com.roblox", "zam.delt"]
+    )
+    for req_pref in ("com.roblox", "zam.delt"):
+        if req_pref not in prefixes:
+            prefixes.append(req_pref)
+
+    create_backend_fn = getattr(cli, "create_backend", create_backend)
+    backend_inst, backend_err = _resolve_menu_backend(
+        cli,
+        existing_cfg,
+        default_backend,
+        default_serial,
+        default_rish,
+        default_mock,
+        probe_env=True,
+    )
+    use_mock_now = default_mock
+    if backend_inst is None:
+        _print(cli, _truncate_line(f"[INFO] {backend_err or 'Không thấy Root/Shizuku/ADB/Termux.'}", width))
+        mock_ans = _prompt(cli, "Dùng chế độ mô phỏng (--mock)? (Y/n)", "y").strip().lower()
+        if mock_ans not in ("", "y", "yes"):
+            return
+        try:
+            backend_inst = create_backend_fn(BackendMode.MOCK)
+            use_mock_now = True
+        except (BackendUnavailableError, ValueError) as exc:
+            print(f"Backend error: {exc}", file=sys.stderr)
+            return
+
+    can_root = bool(getattr(backend_inst, "can_access_appdata", False))
+    packages = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+    if not packages and existing_cfg is not None:
+        packages = _sort_packages([a.package_name for a in existing_cfg.accounts])
+    if not packages:
+        _print(cli, _truncate_line("[WARN] Chưa thấy app Roblox/Delta (tạo mẫu com.roblox.client).", width))
+        packages = ["com.roblox.client"]
+    else:
+        _print(cli, _truncate_line(f"[OK] Quét thấy {len(packages)} app ({backend_inst.name}):", width))
+        for idx, pkg in enumerate(packages[:8], start=1):
+            _print(cli, _truncate_line(f"  {idx}. {pkg} [{_classify_package(pkg)}]", width))
+        if len(packages) > 8:
+            _print(cli, _truncate_line(f"  ... (+{len(packages) - 8} app khác)", width))
+
+    discovered = discover_executor_paths(backend=backend_inst, packages=packages)
+
+    ref_acc = existing_cfg.accounts[0] if (existing_cfg and existing_cfg.accounts) else None
+    if initial_target is not None and initial_target.strip():
+        raw_target = initial_target.strip()
+        _print(cli, _truncate_line(f"[AUTO] Link/ID: {raw_target}", width))
+    else:
+        default_target_hint = (
+            str(ref_acc.place_id)
+            if (ref_acc is not None and ref_acc.join_mode == JoinMode.PUBLIC and ref_acc.place_id > 0)
+            else ("" if ref_acc is not None else str(_DEFAULT_PLACE_ID))
+        )
+        raw_target = _prompt(
+            cli,
+            "Dán PlaceId / Link VIP / Share Link",
+            default_target_hint,
+        )
+
+    try:
+        jmode, place_id, job_id, ps_code, share_code = _simple_parse_target_input(
+            cli,
+            raw_target,
+            existing=ref_acc,
+        )
+    except ValueError as exc:
+        print(f"Invalid target: {exc}", file=sys.stderr)
+        return
+
+    cookie_hint = "Enter=bỏ qua, 'auto'=lấy Root, file .txt, hoặc dán cookie" if can_root else "Enter=bỏ qua, file .txt, hoặc dán cookie"
+    raw_cookie_in = _prompt_optional_with_eof(cli, f"Cookie ({cookie_hint})", "").strip()
+
+    black_screen = False
+    try:
+        black_screen = _parse_bool_input(
+            _prompt_optional_with_eof(cli, "Bật Black Screen giảm lag/nóng? (y/N)", "n"),
+            default=False,
+        )
+    except ValueError:
+        black_screen = False
+
+    cookie_out_dir = cfg_path.resolve().parent / ".cookies"
+    synced_by_pkg: dict[str, dict[str, Any]] = {}
+    pasted_entries: list[dict[str, Optional[str]]] = []
+
+    if raw_cookie_in:
+        if raw_cookie_in.lower() == "auto":
+            if not can_root:
+                _print(cli, _truncate_line("[WARN] 'auto' cần Root; giữ cookie hiện có.", width))
+            else:
+                try:
+                    sync_rows = sync_cookies_from_device_clones(
+                        backend_inst,
+                        packages,
+                        auth_client=None,
+                        out_dir=cookie_out_dir,
+                        verify_api=False,
+                        include_raw=False,
+                    )
+                    guest_pkgs: list[str] = []
+                    for row in sync_rows:
+                        pkg_k = str(row.get("package_name") or "")
+                        if row.get("ok") and pkg_k:
+                            synced_by_pkg[pkg_k] = row
+                        elif _is_guest_or_missing_cookie_extract(row) and pkg_k:
+                            guest_pkgs.append(pkg_k)
+                    _print(cli, _truncate_line(f"[OK] Lấy cookie Root: {len(synced_by_pkg)}/{len(packages)} app.", width))
+                    if guest_pkgs:
+                        _print_guest_clone_cookie_hint(cli, guest_pkgs, len(sync_rows))
+                except (RootRequiredError, OSError, ValueError) as exc:
+                    _print(cli, _truncate_line(f"[WARN] Không lấy được cookie Root: {exc}", width))
+        else:
+            handled_file, file_entries, loaded_p = _try_read_account_file_input(cli, raw_cookie_in)
+            if handled_file:
+                if loaded_p is not None:
+                    pasted_entries.extend(file_entries)
+                    _print(cli, _truncate_line(f"[OK] Đọc {len(file_entries)} cookie từ {loaded_p.name}.", width))
+            else:
+                try:
+                    ck_tok, uname_hint = parse_account_entry_line(raw_cookie_in)
+                    if validate_roblosecurity(ck_tok):
+                        pasted_entries.append({"cookie": ck_tok, "username_hint": uname_hint})
+                    else:
+                        _print(cli, _truncate_line("[WARN] Cookie sai định dạng (bỏ qua).", width))
+                except ValueError:
+                    _print(cli, _truncate_line("[WARN] Cookie/TK:MK:CK không hợp lệ (bỏ qua).", width))
+
+    existing_by_pkg: dict[str, AccountProfile] = {}
+    if existing_cfg is not None:
+        for acc in existing_cfg.accounts:
+            if acc.package_name not in existing_by_pkg or acc.enabled:
+                existing_by_pkg[acc.package_name] = acc
+
+    used_ids: set[str] = set()
+    new_accounts: list[AccountProfile] = []
+    for idx, pkg in enumerate(packages):
+        prev = existing_by_pkg.get(pkg)
+        label = _classify_package(pkg)
+        tag = "global" if label == "Global" else ("vng" if label == "VNG" else "clone")
+        acc_id = prev.id if (prev is not None and prev.id not in used_ids) else _unique_account_id(f"acc-{tag}-{idx + 1}", used_ids)
+        used_ids.add(acc_id)
+
+        ws = _assign_workspace_for_package(pkg, discovered, idx) or (prev.executor_workspace if prev else None)
+        uid = prev.user_id if prev else None
+        uname = prev.username if prev else None
+        cookie_ref = prev.cookie_env_or_ref if (prev and prev.cookie_env_or_ref) else f"env:ROBLOX_COOKIE_{idx + 1}"
+
+        if pkg in synced_by_pkg:
+            srow = synced_by_pkg[pkg]
+            if srow.get("cookie_ref"):
+                cookie_ref = str(srow["cookie_ref"])
+            if srow.get("user_id") is not None:
+                uid = srow["user_id"]
+            if srow.get("username"):
+                uname = srow["username"]
+        elif idx < len(pasted_entries):
+            ck_str = str(pasted_entries[idx]["cookie"])
+            hint_name = pasted_entries[idx].get("username_hint")
+            ck_file = cookie_out_dir / f"{acc_id}.cookie"
+            _write_text_0600(ck_file, ck_str + "\n")
+            cookie_ref = f"file:{ck_file}"
+            if hint_name and not uname:
+                uname = str(hint_name)
+            if can_root:
+                try:
+                    inject_cookie(pkg, ck_str, backend=backend_inst)
+                except Exception as exc:
+                    _print(cli, _truncate_line(f"  [WARN] Inject {pkg}: {exc}", width))
+
+        new_accounts.append(
+            AccountProfile(
+                id=acc_id,
+                name=prev.name if prev else str(uname or f"Account {idx + 1} ({label})"),
+                package_name=pkg,
+                enabled=True,
+                user_id=uid,
+                username=uname,
+                place_id=place_id,
+                join_mode=jmode,
+                job_id=job_id,
+                private_server_code=ps_code,
+                share_code=share_code,
+                launch_data=prev.launch_data if prev else None,
+                executor_workspace=ws,
+                cookie_env_or_ref=cookie_ref,
+                backup_cookies_file=prev.backup_cookies_file if prev else None,
+                check_interval_sec=prev.check_interval_sec if prev else 30.0,
+                heartbeat_timeout_sec=prev.heartbeat_timeout_sec if prev else 90.0,
+                max_rejoins_per_hour=prev.max_rejoins_per_hour if prev else 12,
+                require_heartbeat=prev.require_heartbeat if prev else False,
+            )
+        )
+
+    try:
+        cfg_backend = BackendMode(backend_inst.name)
+    except ValueError:
+        cfg_backend = BackendMode.MOCK if use_mock_now else BackendMode.AUTO
+
+    cfg = PotatoConfig(
+        tool_name=existing_cfg.tool_name if existing_cfg else "Potato Rejoin",
+        backend_mode=cfg_backend,
+        adb_serial=default_serial or (existing_cfg.adb_serial if existing_cfg else None),
+        rish_path=default_rish or (existing_cfg.rish_path if existing_cfg else None),
+        poll_interval_sec=existing_cfg.poll_interval_sec if existing_cfg else 5.0,
+        launch_stagger_sec=existing_cfg.launch_stagger_sec if existing_cfg else 5.0,
+        startup_grace_sec=existing_cfg.startup_grace_sec if existing_cfg else 45.0,
+        check_method=existing_cfg.check_method if existing_cfg else CheckMethod.HYBRID,
+        package_prefixes=prefixes,
+        freeform_multi_window=existing_cfg.freeform_multi_window if existing_cfg else False,
+        auto_rotate_cookie=existing_cfg.auto_rotate_cookie if existing_cfg else True,
+        auto_guard=existing_cfg.auto_guard if existing_cfg else False,
+        run_duration_minutes=existing_cfg.run_duration_minutes if existing_cfg else None,
+        enable_screen_check=existing_cfg.enable_screen_check if existing_cfg else False,
+        accounts=new_accounts,
+        optimizer=existing_cfg.optimizer if existing_cfg else OptimizerConfig(apply_on_start=False, wake_lock=True),
+        server=existing_cfg.server if existing_cfg else ServerConfig(host="127.0.0.1", port=8787),
+        webhook=existing_cfg.webhook if existing_cfg else WebhookConfig(),
+        discord_bot=existing_cfg.discord_bot if existing_cfg else DiscordBotConfig(),
+    )
+
+    saved = _save_config_or_print(cli, cfg, str(cfg_path))
+    if saved is None:
+        return
+    _print(cli, _truncate_line(f"[OK] Đã lưu {len(cfg.accounts)} nick -> {saved.name} ({jmode.value})", width))
+
+    _simple_deploy_bridge_auto(
+        cli,
+        cfg,
+        discovered,
+        backend_inst,
+        black_screen=black_screen,
+        width=width,
+    )
+
+    start_ans = _prompt_optional_with_eof(cli, "Chạy Auto-Rejoin ngay? (Y/n)", "y").strip().lower()
+    if start_ans in ("", "y", "yes"):
+        _simple_launch_watchdog(
+            cli,
+            cfg,
+            saved,
+            default_backend,
+            default_serial,
+            default_rish,
+            bool(use_mock_now or cfg.backend_mode == BackendMode.MOCK),
+        )
+
+
+def _simple_start_watchdog(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    cfg_path = Path(default_cfg)
+    if not cfg_path.is_file():
+        go_setup = _prompt(cli, "Chưa có config.json. Cài nhanh 1 bước ngay? (Y/n)", "y").strip().lower()
+        if go_setup in ("", "y", "yes"):
+            _simple_one_step_setup_and_run(
+                cli,
+                default_cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+            )
+        return
+    cfg = _load_config_or_print(cli, str(cfg_path))
+    if cfg is None:
+        return
+    if not cfg.accounts:
+        go_setup = _prompt(cli, "Config chưa có nick nào. Cài nhanh 1 bước ngay? (Y/n)", "y").strip().lower()
+        if go_setup in ("", "y", "yes"):
+            _simple_one_step_setup_and_run(
+                cli,
+                default_cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+            )
+        return
+    _simple_launch_watchdog(cli, cfg, cfg_path, default_backend, default_serial, default_rish, default_mock)
+
+
+def _simple_change_game_target(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    width = get_responsive_menu_width(max_width=62, min_width=32)
+    cfg_path = Path(default_cfg)
+    if not cfg_path.is_file():
+        _print(cli, _truncate_line("[INFO] Chưa có config.json — chuyển sang [1] Cài 1 bước.", width))
+        _simple_one_step_setup_and_run(cli, default_cfg, default_backend, default_serial, default_rish, default_mock)
+        return
+    cfg = _load_config_or_print(cli, str(cfg_path))
+    if cfg is None or not cfg.accounts:
+        _print(cli, _truncate_line("[INFO] Config chưa có nick nào. Hãy chạy mục [1].", width))
+        return
+
+    _print(cli, _truncate_line(f"Hiện tại: {_describe_account_target(cfg.accounts[0])} ({len(cfg.accounts)} nick)", width))
+    raw_in = _prompt(cli, "Dán PlaceId / Link VIP / Share Link (trống=hủy)", "").strip()
+    if not raw_in:
+        return
+    try:
+        jmode, new_pid, new_job, new_ps, new_share = _simple_parse_target_input(
+            cli,
+            raw_in,
+            existing=cfg.accounts[0],
+        )
+    except ValueError as exc:
+        print(f"Invalid target: {exc}", file=sys.stderr)
+        return
+
+    for acc in cfg.accounts:
+        acc.join_mode = jmode
+        acc.place_id = new_pid
+        acc.job_id = new_job
+        acc.private_server_code = new_ps
+        acc.share_code = new_share
+    saved = _save_config_or_print(cli, cfg, str(cfg_path))
+    if saved is not None:
+        _print(cli, _truncate_line(f"[OK] Đã đổi {len(cfg.accounts)} nick -> {_describe_account_target(cfg.accounts[0])}", width))
+
+
+def _simple_doctor(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    width = get_responsive_menu_width(max_width=62, min_width=32)
+    detect_fn = getattr(cli, "detect_environment", None)
+    report: Any = None
+    if callable(detect_fn):
+        try:
+            report = detect_fn(adb_serial=default_serial, rish_path=default_rish, probe=True)
+        except Exception as exc:
+            _print(cli, _truncate_line(f"[WARN] Doctor probe error: {exc}", width))
+
+    _print(cli, "")
+    _print(cli, "=" * width)
+    _print(cli, _truncate_line(f"  Potato Rejoin Doctor (v{getattr(cli, '__version__', '0.1.0')})", width))
+    _print(cli, "=" * width)
+    if report is not None:
+        root_txt = "CO (uid=0)" if report.root_available else "KHONG"
+        shiz_txt = "CO" if report.shizuku_available else "KHONG"
+        adb_txt = "CO" if report.adb_available else "KHONG"
+        _print(cli, _truncate_line(f"  Mode   : {report.recommended_mode}", width))
+        _print(cli, _truncate_line(f"  Root   : {root_txt} ({report.binaries.get('su') or 'none'})", width))
+        _print(cli, _truncate_line(f"  Shizuku: {shiz_txt} | ADB: {adb_txt}", width))
+        if report.termux_playstore_warning:
+            for wline in _wrap_warning_lines(str(report.termux_playstore_warning), width):
+                _print(cli, wline)
+        magisk_warn, _ = _resolve_magisk_probe(report, probed=True)
+        if magisk_warn:
+            for wline in _wrap_warning_lines(magisk_warn, width):
+                _print(cli, wline)
+        elif not report.root_available and (_has_no_su_program_note(report) or (report.is_termux and not report.has_su)):
+            for wline in _wrap_warning_lines(_CLOUD_PHONE_ROOT_HINT, width):
+                _print(cli, wline)
+
+    cfg_loaded: Optional[PotatoConfig] = None
+    if Path(default_cfg).is_file():
+        try:
+            cfg_loaded = load_config(default_cfg)
+        except (OSError, ValueError):
+            cfg_loaded = None
+
+    backend_inst, _ = _resolve_menu_backend(
+        cli,
+        cfg_loaded,
+        default_backend,
+        default_serial,
+        default_rish,
+        default_mock,
+        probe_env=True,
+    )
+    if backend_inst is not None:
+        prefixes = list(cfg_loaded.package_prefixes) if (cfg_loaded and cfg_loaded.package_prefixes) else ["com.roblox", "zam.delt"]
+        pkgs = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+        _print(cli, _truncate_line(f"  Clones : {len(pkgs)} app ({backend_inst.name})", width))
+        for pkg in pkgs:
+            _print(cli, _truncate_line(f"    - {pkg} [{_classify_package(pkg)}]", width))
+        execs = discover_executor_paths(backend=backend_inst, packages=pkgs)
+        autoexecs = list(dict.fromkeys(str(e["autoexec"]) for e in execs if e.get("autoexec")))
+        if autoexecs:
+            _print(cli, _truncate_line(f"  Autoexec: {len(autoexecs)} thư mục", width))
+            for ae in autoexecs[:4]:
+                _print(cli, _truncate_line(f"    - {ae}", width))
+        else:
+            _print(cli, _truncate_line("  Autoexec: (chưa thấy)", width))
+    else:
+        _print(cli, _truncate_line("  Clones : (chưa có backend live)", width))
+
+
+def _simple_cookie_and_bridge_menu(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    width = get_responsive_menu_width(max_width=62, min_width=32)
+    color_on = _menu_color_active()
+    _print_menu_block(
+        cli,
+        "--- Cookie & Lua Bridge ---",
+        [
+            ("  1", "Tự lấy Cookie từ app Clone (Root)", _ANSI_GREEN, False),
+            ("  2", "Dán Cookie / TK:MK:CK", _ANSI_CYAN, False),
+            ("  3", "Nhập Cookie từ file .txt", _ANSI_CYAN, False),
+            ("  4", "Cài Lua Bridge (FPS / BlackScreen)", _ANSI_YELLOW, False),
+            ("  5", "Quản lý Cookie đầy đủ", _ANSI_CYAN, False),
+            ("  0", "Quay lại", _ANSI_RED, False),
+        ],
+        use_color=color_on,
+        max_width=width,
+    )
+    sub = _prompt(cli, "Chọn [0-5]", "0").strip().lower()
+    if sub in ("0", ""):
+        return
+    if sub == "1":
+        cli._cmd_sync_cookies(
+            argparse.Namespace(
+                config=default_cfg,
+                backend=default_backend,
+                mock=default_mock,
+                adb_serial=default_serial,
+                rish_path=default_rish,
+                out_dir=None,
+                no_verify=False,
+                users_base_url=None,
+                place_id=None,
+            )
+        )
+        return
+    if sub in ("2", "3"):
+        cfg_path = Path(default_cfg)
+        if not cfg_path.is_file():
+            _print(cli, _truncate_line("[INFO] Chưa có config.json — chạy [1] Cài 1 bước trước.", width))
+            return
+        cfg = _load_config_or_print(cli, str(cfg_path))
+        if cfg is None or not cfg.accounts:
+            _print(cli, _truncate_line("[INFO] Config chưa có nick nào.", width))
+            return
+        prompt_lbl = "Đường dẫn file .txt" if sub == "3" else "Dán Cookie hoặc TK:MK:CK"
+        raw_val = _prompt(cli, prompt_lbl, "").strip()
+        if not raw_val:
+            return
+        entries: list[dict[str, Optional[str]]] = []
+        handled, file_entries, loaded_p = _try_read_account_file_input(cli, raw_val)
+        if handled:
+            if loaded_p is None:
+                return
+            entries.extend(file_entries)
+        else:
+            try:
+                tok, hint = parse_account_entry_line(raw_val)
+                if not validate_roblosecurity(tok):
+                    print("Invalid .ROBLOSECURITY cookie format.", file=sys.stderr)
+                    return
+                entries.append({"cookie": tok, "username_hint": hint})
+            except ValueError as exc:
+                print(f"Invalid cookie input: {exc}", file=sys.stderr)
+                return
+        ck_dir = cfg_path.resolve().parent / ".cookies"
+        backend_inst, _ = _resolve_menu_backend(
+            cli, cfg, default_backend, default_serial, default_rish, default_mock, probe_env=False
+        )
+        can_root = bool(backend_inst is not None and getattr(backend_inst, "can_access_appdata", False))
+        applied = 0
+        for idx, item in enumerate(entries):
+            if idx >= len(cfg.accounts):
+                break
+            acc = cfg.accounts[idx]
+            ck_str = str(item["cookie"])
+            ck_file = ck_dir / f"{acc.id}.cookie"
+            _write_text_0600(ck_file, ck_str + "\n")
+            acc.cookie_env_or_ref = f"file:{ck_file}"
+            if item.get("username_hint") and not acc.username:
+                acc.username = str(item["username_hint"])
+            if can_root and backend_inst is not None:
+                try:
+                    inject_cookie(acc.package_name, ck_str, backend=backend_inst)
+                except Exception as exc:
+                    _print(cli, _truncate_line(f"  [WARN] Inject {acc.package_name}: {exc}", width))
+            applied += 1
+        if _save_config_or_print(cli, cfg, str(cfg_path)) is not None:
+            _print(cli, _truncate_line(f"[OK] Đã gắn {applied} cookie (0600).", width))
+        return
+    if sub == "4":
+        _handle_deploy_bridge(cli, default_cfg, default_backend, default_serial, default_rish, default_mock)
+        return
+    if sub == "5":
+        menu_cookie_manager(
+            default_cfg, default_backend, default_serial, default_rish, default_mock, cli_mod=cli
+        )
+        return
+    _print(cli, _truncate_line(f"Lựa chọn không hợp lệ: {sub!r}", width))
+
+
+def _simple_background_menu(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    width = get_responsive_menu_width(max_width=62, min_width=32)
+    color_on = _menu_color_active()
+    boot_script = Path.home() / ".termux" / "boot" / "potato_rejoin.sh"
+    boot_state = "ĐANG BẬT" if boot_script.is_file() else "ĐANG TẮT"
+    log_path = Path.home() / ".potato_rejoin" / "logs" / "potato_rejoin.log"
+
+    _print_menu_block(
+        cli,
+        "--- Treo nền 24/7 & Log ---",
+        [
+            ("  1", "Bắt đầu treo nền 24/7 (tmux/wakelock)", _ANSI_GREEN, False),
+            ("  2", "Xem 30 dòng log cuối", _ANSI_CYAN, False),
+            ("  3", "Dừng tiến trình treo nền (tmux)", _ANSI_YELLOW, False),
+            ("  4", f"Termux:Boot tự chạy ({boot_state})", _ANSI_CYAN, False),
+            ("  0", "Quay lại", _ANSI_RED, False),
+        ],
+        use_color=color_on,
+        max_width=width,
+    )
+    sub = _prompt(cli, "Chọn [0-4]", "0").strip().lower()
+    if sub in ("0", ""):
+        return
+    if sub == "1":
+        if not Path(default_cfg).is_file():
+            print(f"Config file not found: {default_cfg}", file=sys.stderr)
+            return
+        tmux_bin = shutil.which("tmux")
+        if os.name != "nt" and tmux_bin:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            launch_base = _detect_default_launch_command()
+            if _is_termux_shell_env():
+                launch_base = _normalize_termux_launch_cmd(launch_base)
+            extra = " --mock" if default_mock else (f" --backend {shlex.quote(default_backend)}" if default_backend else "")
+            if default_serial:
+                extra += f" --adb-serial {shlex.quote(default_serial)}"
+            if default_rish:
+                extra += f" --rish-path {shlex.quote(default_rish)}"
+            inner = (
+                f"{launch_base} run --config {shlex.quote(str(Path(default_cfg).resolve()))}"
+                f"{extra} --no-tui >> {shlex.quote(str(log_path))} 2>&1"
+            )
+            subprocess.run([tmux_bin, "kill-session", "-t", "potato_rejoin"], capture_output=True, check=False)
+            res = subprocess.run(
+                [tmux_bin, "new-session", "-d", "-s", "potato_rejoin", inner],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                _print(cli, _truncate_line("[OK] Đang chạy nền tmux: potato_rejoin", width))
+                _print(cli, _truncate_line("     Xem trực tiếp: tmux attach -t potato_rejoin", width))
+                return
+            _print(cli, _truncate_line(f"[WARN] tmux lỗi, chuyển wake-lock loop.", width))
+        run_builtin_wakelock_loop(
+            default_cfg,
+            cli_mod=cli,
+            mock=default_mock,
+            backend=default_backend,
+            adb_serial=default_serial,
+            rish_path=default_rish,
+        )
+        return
+    if sub == "2":
+        lines = read_tail_log_lines(log_path, max_lines=30)
+        if not lines:
+            _print(cli, _truncate_line(f"Chưa có log: {log_path}", width))
+            return
+        _print(cli, _truncate_line(f"--- {len(lines)} dòng cuối ---", width))
+        for line in lines:
+            _print(cli, line)
+        return
+    if sub == "3":
+        tmux_bin = shutil.which("tmux")
+        if os.name != "nt" and tmux_bin:
+            res = subprocess.run(
+                [tmux_bin, "kill-session", "-t", "potato_rejoin"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                _print(cli, _truncate_line("[OK] Đã dừng session tmux 'potato_rejoin'.", width))
+            else:
+                _print(cli, _truncate_line("[INFO] Không có session tmux 'potato_rejoin' đang chạy.", width))
+        else:
+            _print(cli, _truncate_line("[INFO] Không có tmux. Bấm Ctrl+C ở tab đang chạy để dừng.", width))
+        return
+    if sub == "4":
+        if boot_script.is_file():
+            try:
+                boot_script.unlink()
+                _print(cli, _truncate_line("[OK] Đã TẮT Termux:Boot (xóa script boot).", width))
+            except OSError as exc:
+                print(f"Failed removing boot script: {exc}", file=sys.stderr)
+        else:
+            try:
+                res = install_termux_boot_script(
+                    config_path=default_cfg,
+                    backend_mode=default_backend,
+                )
+                _print(cli, _truncate_line(f"[OK] Đã BẬT Termux:Boot -> {Path(res['script_path']).name}", width))
+            except (OSError, ValueError) as exc:
+                print(f"Failed installing Termux:Boot script: {exc}", file=sys.stderr)
+        return
+    _print(cli, _truncate_line(f"Lựa chọn không hợp lệ: {sub!r}", width))
+
+
+def run_simple_menu(
+    args_or_config: str | Path | argparse.Namespace = "config.json",
+    *,
+    config_path: Optional[str | Path] = None,
+    backend: Optional[str] = None,
+    adb_serial: Optional[str] = None,
+    rish_path: Optional[str] = None,
+    mock: Optional[bool] = None,
+    cli_mod: Any = None,
+) -> int:
+    """Run the minimalist 6-option Simple Menu with 1-step paste-URL-and-go setup."""
+    is_namespace = isinstance(args_or_config, argparse.Namespace)
+    pending_target: Optional[str] = None
+    if is_namespace:
+        default_cfg = str(config_path or getattr(args_or_config, "config", None) or "config.json")
+        default_mock = bool(
+            mock
+            if mock is not None
+            else (
+                getattr(args_or_config, "mock", False)
+                or getattr(args_or_config, "top_mock", False)
+            )
+        )
+        default_backend = backend if backend is not None else getattr(args_or_config, "backend", None)
+        default_serial = adb_serial if adb_serial is not None else getattr(args_or_config, "adb_serial", None)
+        default_rish = rish_path if rish_path is not None else getattr(args_or_config, "rish_path", None)
+        raw_t = getattr(args_or_config, "target", None)
+        if raw_t and str(raw_t).strip():
+            pending_target = str(raw_t).strip()
+    else:
+        default_cfg = str(config_path if config_path is not None else args_or_config)
+        default_mock = bool(mock) if mock is not None else False
+        default_backend = backend
+        default_serial = adb_serial
+        default_rish = rish_path
+
+    cli = _resolve_cli(cli_mod)
+    if pending_target is not None:
+        try:
+            _simple_one_step_setup_and_run(
+                cli,
+                default_cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+                initial_target=pending_target,
+            )
+        except (EOFError, KeyboardInterrupt):
+            _print(cli, "")
+            _print(cli, "Đã thoát Potato Rejoin / Exited.")
+        return 0
+
+    env_cache: dict[str, Any] = {}
+    cfg_cache: dict[str, Any] = {}
+
+    while True:
+        color_on = _menu_color_active()
+        width = get_responsive_menu_width(max_width=62, min_width=32)
+        env_report, magisk_warn, root_confirmed = _get_cached_menu_env(cli, env_cache)
+        version = str(getattr(cli, "__version__", "0.1.0"))
+        cfg_p = Path(default_cfg)
+        cfg_obj, cfg_err = _load_config_for_header(cfg_p, cfg_cache)
+
+        if default_mock:
+            mode_lbl = "mock"
+        elif default_backend:
+            mode_lbl = default_backend
+        elif cfg_obj is not None and cfg_obj.backend_mode != BackendMode.AUTO:
+            mode_lbl = cfg_obj.backend_mode.value
+        elif env_report is not None:
+            rec = getattr(env_report, "recommended_mode", "auto")
+            if root_confirmed and not getattr(env_report, "root_available", False):
+                rec = BackendMode.ROOT.value
+            mode_lbl = str(rec)
+        else:
+            mode_lbl = "auto"
+
+        if cfg_obj is not None:
+            en = sum(1 for a in cfg_obj.accounts if a.enabled)
+            cfg_lbl = f"{en}/{len(cfg_obj.accounts)} nick"
+        elif cfg_err is not None:
+            cfg_lbl = "config loi JSON"
+        else:
+            cfg_lbl = "chua cai (bam 1)"
+
+        border = "=" * width
+        title_line = _truncate_line(f" Potato Rejoin v{version} (Simple)", width)
+        stat_line = _truncate_line(f" Mode: {mode_lbl} | {cfg_lbl}", width)
+
+        _print(cli, "")
+        if color_on:
+            _print(cli, f"{_ANSI_CYAN}{border}{_ANSI_RESET}")
+            _print(cli, f"{_ANSI_BOLD}{_ANSI_CYAN}{title_line}{_ANSI_RESET}")
+            _print(cli, f"{_ANSI_DIM}{stat_line}{_ANSI_RESET}")
+            _print(cli, f"{_ANSI_CYAN}{border}{_ANSI_RESET}")
+        else:
+            _print(cli, border)
+            _print(cli, title_line)
+            _print(cli, stat_line)
+            _print(cli, border)
+
+        if magisk_warn:
+            for wline in _wrap_warning_lines(magisk_warn, width):
+                _print(cli, f"{_ANSI_YELLOW}{wline}{_ANSI_RESET}" if color_on else wline)
+        elif (
+            env_report is not None
+            and not getattr(env_report, "root_available", False)
+            and not root_confirmed
+            and _has_no_su_program_note(env_report)
+        ):
+            for wline in _wrap_warning_lines("Cloud Phone: bat 'R ROOT' + reboot de dung Root.", width):
+                _print(cli, f"{_ANSI_YELLOW}{wline}{_ANSI_RESET}" if color_on else wline)
+
+        _print_menu_block(
+            cli,
+            None,
+            [
+                ("1", "Cài 1 bước & Chạy ngay", _ANSI_GREEN, True),
+                ("2", "Chạy Auto-Rejoin ngay", _ANSI_GREEN, False),
+                ("3", "Đổi Game / Link VIP / Share", _ANSI_CYAN, False),
+                ("4", "Kiểm tra hệ thống & Root (Doctor)", _ANSI_CYAN, False),
+                ("5", "Cookie & Cài Lua Bridge", _ANSI_CYAN, False),
+                ("6", "Treo nền 24/7 & Xem Log / Dừng", _ANSI_CYAN, False),
+            ],
+            use_color=color_on,
+            max_width=width,
+        )
+        footer_text = "a. Đầy đủ (12) | s. Shouko (20) | 0. Thoát"
+        if len(footer_text) <= width:
+            _print(cli, f"{_ANSI_DIM}{footer_text}{_ANSI_RESET}" if color_on else footer_text)
+        else:
+            for fline in (
+                _truncate_line("a. Menu đầy đủ (12) | s. Shouko (20)", width),
+                _truncate_line("0. Thoát", width),
+            ):
+                _print(cli, f"{_ANSI_DIM}{fline}{_ANSI_RESET}" if color_on else fline)
+
+        try:
+            choice = _prompt(cli, "Chọn [1-6, a, s, 0] hoặc dán link", "0")
+        except (EOFError, KeyboardInterrupt):
+            _print(cli, "")
+            _print(cli, "Đã thoát Potato Rejoin / Exited.")
+            return 0
+
+        stripped = choice.strip()
+        low = stripped.lower()
+        if low in ("0", "quit", "exit"):
+            _print(cli, "Tạm biệt / Goodbye!")
+            return 0
+
+        try:
+            pasted_url: Optional[dict[str, Any]] = None
+            try:
+                pasted_url = _detect_url_target(cli, stripped)
+            except ValueError as exc:
+                print(f"Invalid URL: {exc}", file=sys.stderr)
+                continue
+
+            if pasted_url is not None:
+                _simple_one_step_setup_and_run(
+                    cli,
+                    default_cfg,
+                    default_backend,
+                    default_serial,
+                    default_rish,
+                    default_mock,
+                    initial_target=stripped,
+                )
+                cfg_cache.clear()
+                env_cache.clear()
+            elif low == "1":
+                _simple_one_step_setup_and_run(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+                cfg_cache.clear()
+                env_cache.clear()
+            elif low == "2":
+                _simple_start_watchdog(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+                cfg_cache.clear()
+            elif low == "3":
+                _simple_change_game_target(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+                cfg_cache.clear()
+            elif low == "4":
+                _simple_doctor(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+                env_cache.clear()
+            elif low == "5":
+                _simple_cookie_and_bridge_menu(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+                cfg_cache.clear()
+            elif low == "6":
+                _simple_background_menu(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+            elif low in ("a", "all", "full", "menu"):
+                run_termux_menu(
+                    argparse.Namespace(
+                        config=default_cfg,
+                        mock=default_mock,
+                        backend=default_backend,
+                        adb_serial=default_serial,
+                        rish_path=default_rish,
+                    ),
+                    cli_mod=cli,
+                )
+                cfg_cache.clear()
+                env_cache.clear()
+            elif low in ("s", "shouko", "shk"):
+                run_shouko_menu(
+                    default_cfg,
+                    backend=default_backend,
+                    adb_serial=default_serial,
+                    rish_path=default_rish,
+                    mock=default_mock,
+                    cli_mod=cli,
+                )
+                cfg_cache.clear()
+                env_cache.clear()
+            elif low in ("q", "quick", "wizard"):
+                run_quick_setup_wizard(
+                    default_cfg,
+                    backend=default_backend,
+                    adb_serial=default_serial,
+                    rish_path=default_rish,
+                    mock=default_mock,
+                    cli_mod=cli,
+                )
+                cfg_cache.clear()
+                env_cache.clear()
+            elif low == "7":
+                cli._menu_ios_links(default_cfg)
+            else:
+                _print(cli, _truncate_line(f"Lựa chọn không hợp lệ: {stripped!r}", width))
+        except (EOFError, KeyboardInterrupt):
+            _print(cli, "")
+            _print(cli, "Đã thoát Potato Rejoin / Exited.")
+            return 0
+
+
 def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
     """Run the interactive Termux & Desktop control menu loop (s, 1..12, q, 0)."""
     cli = _resolve_cli(cli_mod)
     default_cfg = str(getattr(args, "config", None) or "config.json")
-    default_mock = bool(getattr(args, "mock", False))
+    default_mock = bool(getattr(args, "mock", False) or getattr(args, "top_mock", False))
     default_backend = getattr(args, "backend", None)
     default_serial = getattr(args, "adb_serial", None)
     default_rish = getattr(args, "rish_path", None)
+    env_cache: dict[str, Any] = {}
+    cfg_cache: dict[str, Any] = {}
 
     while True:
         color_on = _menu_color_active()
         width = get_responsive_menu_width()
-        env_report: Any = None
-        detect_fn = getattr(cli, "detect_environment", None)
-        if callable(detect_fn):
-            try:
-                env_report = detect_fn(probe=False)
-            except Exception:
-                env_report = None
-        magisk_warn = detect_magisk_permission_warning(env_report, probed=False)
+        env_report, magisk_warn, root_confirmed = _get_cached_menu_env(cli, env_cache)
         magisk_fits_header = bool(magisk_warn and width >= len(f"  [!] {magisk_warn}"))
 
         _print(cli, "")
@@ -6143,6 +7810,10 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
             use_color=color_on,
             env_report=env_report,
             include_magisk_warning=magisk_fits_header,
+            magisk_warning=magisk_warn,
+            width=width,
+            root_confirmed=root_confirmed,
+            config_cache=cfg_cache,
         ):
             _print(cli, header_line)
         if magisk_warn and not magisk_fits_header:
@@ -6155,9 +7826,10 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
             None,
             [
                 ("  s", "Giao diện Shouko Rejoin [1..20] (Freeform/Logout/FixCookie/Prefix)", _ANSI_CYAN, True),
-                (" 12", "Cài Nhanh Kiểu Shop (TK:MK:CK -> Game -> SVV -> Chạy!) [q]", _ANSI_YELLOW, True),
+                (" 12", "Cài Nhanh Kiểu Shop [q] (TK:MK:CK -> Game -> SVV -> Chạy!)", _ANSI_YELLOW, True),
             ],
             use_color=color_on,
+            max_width=width,
         )
         _print_menu_block(
             cli,
@@ -6177,10 +7849,11 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
                 ("  0", "Thoát (Exit)", _ANSI_RED, False),
             ],
             use_color=color_on,
+            max_width=width,
         )
 
         try:
-            choice = _prompt(cli, "Chọn chức năng / Choose [0-12, q, s]", "0")
+            choice = _prompt(cli, "Chọn chức năng / Choose [0-12, q, s, e=simple]", "0")
         except (EOFError, KeyboardInterrupt):
             _print(cli, "")
             _print(cli, "Đã thoát Potato Rejoin / Exited.")
@@ -6192,7 +7865,18 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
             return 0
 
         try:
-            if low in ("s", "shouko", "shk"):
+            if low in ("e", "ez", "simple"):
+                run_simple_menu(
+                    default_cfg,
+                    backend=default_backend,
+                    adb_serial=default_serial,
+                    rish_path=default_rish,
+                    mock=default_mock,
+                    cli_mod=cli,
+                )
+                env_cache.clear()
+                cfg_cache.clear()
+            elif low in ("s", "shouko", "shk"):
                 run_shouko_menu(
                     default_cfg,
                     backend=default_backend,
@@ -6201,6 +7885,8 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
                     mock=default_mock,
                     cli_mod=cli,
                 )
+                env_cache.clear()
+                cfg_cache.clear()
             elif low in ("12", "q", "quick", "wizard"):
                 run_quick_setup_wizard(
                     default_cfg,
@@ -6210,12 +7896,22 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
                     mock=default_mock,
                     cli_mod=cli,
                 )
+                env_cache.clear()
             elif low == "1":
                 _handle_auto_setup(cli, default_cfg, default_backend, default_serial, default_rish, default_mock)
+                env_cache.clear()
             elif low == "2":
                 _handle_deploy_bridge(cli, default_cfg, default_backend, default_serial, default_rish, default_mock)
             elif low == "3":
-                _handle_doctor_and_scan(cli, default_backend, default_serial, default_rish, default_mock)
+                _handle_doctor_and_scan(
+                    cli,
+                    default_backend,
+                    default_serial,
+                    default_rish,
+                    default_mock,
+                    default_cfg=default_cfg,
+                )
+                env_cache.clear()
             elif low == "4":
                 _handle_run_watchdog(cli, default_cfg, default_backend, default_serial, default_rish, default_mock)
             elif low == "5":
@@ -6256,6 +7952,8 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
                     default_rish,
                     default_mock,
                 )
+                env_cache.clear()
+                cfg_cache.clear()
             elif low == "10":
                 _menu_discord_config(cli, default_cfg)
             elif low == "11":
@@ -6288,6 +7986,7 @@ __all__ = [
     "run_builtin_wakelock_loop",
     "run_quick_setup_wizard",
     "run_shouko_menu",
+    "run_simple_menu",
     "run_termux_menu",
     "setup_shizuku_pair_in_termux",
 ]

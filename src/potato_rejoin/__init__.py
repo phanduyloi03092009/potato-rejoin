@@ -2,103 +2,150 @@
 
 from __future__ import annotations
 
-from .backends import get_system_memory_percent
-from .config import (
-    config_from_dict,
-    config_to_dict,
-    default_example_config,
-    load_config,
-    save_config,
-    validate_config,
-)
-from .cookie_vault import (
-    CookieLogoutResult,
-    NoValidBackupCookieError,
-    batch_import_account_entries,
-    batch_import_and_verify_cookies,
-    fix_login_cookie,
-    hash_cookie_token,
-    load_account_entries_from_file,
-    load_cookies_from_file,
-    logout_cookie,
-    parse_account_entry_line,
-    rotate_backup_cookie,
-    sync_cookies_from_device_clones,
-)
-from .discord_bot import DiscordBotController
-from .engine import WatchdogEngine, resolve_cookie_ref, resolve_secret_ref
-from .error_policy import (
-    ERROR_POLICY_TABLE,
-    ErrorPolicyEntry,
-    HourlyCircuitBreaker,
-    compute_backoff_delay,
-    evaluate_recovery,
-    get_error_policy,
-    parse_error_code_from_message,
-)
-from .heartbeat import read_all_workspace_heartbeats
-from .launcher import build_ios_shortcut_links
-from .models import (
-    CONFIG_SCHEMA_VERSION,
-    MAX_LAUNCH_DATA_BYTES,
-    UNSET,
-    AccountProfile,
-    AccountRuntimeStatus,
-    BackendMode,
-    CheckMethod,
-    DetectionEvent,
-    DiscordBotConfig,
-    HeartbeatPayload,
-    JoinMode,
-    OptimizerConfig,
-    PotatoConfig,
-    ProcessSample,
-    RecoveryAction,
-    RecoveryDecision,
-    ServerConfig,
-    UnsetType,
-    WebhookConfig,
-    coalesce_unset,
-    is_set,
-    is_unset,
-    to_serializable,
-)
-from .optimizer import (
-    get_android_id,
-    set_android_id,
-    set_freeform_multi_window,
-)
-from .parsers import parse_meminfo_percent
-from . import screen_detector, setup_wizard, termux_menu
-from .screen_detector import (
-    ScreenAnalysisResult,
-    analyze_roblox_screen,
-    decode_png_rgba,
-    encode_png_rgba,
-)
-from .setup_wizard import (
-    EXECUTOR_PRESETS,
-    auto_setup_config,
-    deploy_lua_bridge,
-    discover_executor_paths,
-    read_bridge_template_text,
-    render_customized_bridge_luau,
-)
-from .termux_menu import (
-    build_menu_status_header,
-    detect_magisk_permission_warning,
-    get_responsive_menu_width,
-    install_termux_boot_script,
-    install_termux_shortcut_and_alias,
-    read_tail_log_lines,
-    run_builtin_wakelock_loop,
-    run_quick_setup_wizard,
-    run_shouko_menu,
-    run_termux_menu,
-    setup_shizuku_pair_in_termux,
-)
+import importlib
+from typing import Any
 
 __version__ = "0.1.0"
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "backends",
+        "cli",
+        "config",
+        "cookie_vault",
+        "discord_bot",
+        "engine",
+        "error_policy",
+        "heartbeat",
+        "launcher",
+        "models",
+        "optimizer",
+        "parsers",
+        "roblox_api",
+        "screen_detector",
+        "server",
+        "setup_wizard",
+        "termux_menu",
+        "webhook",
+    }
+)
+
+_LAZY_EXPORTS: dict[str, str] = {
+    # backends
+    "get_system_memory_percent": "backends",
+    # config
+    "config_from_dict": "config",
+    "config_to_dict": "config",
+    "default_example_config": "config",
+    "load_config": "config",
+    "save_config": "config",
+    "validate_config": "config",
+    # cookie_vault
+    "CookieLogoutResult": "cookie_vault",
+    "NoValidBackupCookieError": "cookie_vault",
+    "batch_import_account_entries": "cookie_vault",
+    "batch_import_and_verify_cookies": "cookie_vault",
+    "fix_login_cookie": "cookie_vault",
+    "hash_cookie_token": "cookie_vault",
+    "load_account_entries_from_file": "cookie_vault",
+    "load_cookies_from_file": "cookie_vault",
+    "logout_cookie": "cookie_vault",
+    "parse_account_entry_line": "cookie_vault",
+    "rotate_backup_cookie": "cookie_vault",
+    "sync_cookies_from_device_clones": "cookie_vault",
+    # discord_bot
+    "DiscordBotController": "discord_bot",
+    # engine
+    "WatchdogEngine": "engine",
+    "resolve_cookie_ref": "engine",
+    "resolve_secret_ref": "engine",
+    # error_policy
+    "ERROR_POLICY_TABLE": "error_policy",
+    "ErrorPolicyEntry": "error_policy",
+    "HourlyCircuitBreaker": "error_policy",
+    "compute_backoff_delay": "error_policy",
+    "evaluate_recovery": "error_policy",
+    "get_error_policy": "error_policy",
+    "parse_error_code_from_message": "error_policy",
+    # heartbeat
+    "read_all_workspace_heartbeats": "heartbeat",
+    # launcher
+    "build_ios_shortcut_links": "launcher",
+    # models
+    "CONFIG_SCHEMA_VERSION": "models",
+    "MAX_LAUNCH_DATA_BYTES": "models",
+    "UNSET": "models",
+    "AccountProfile": "models",
+    "AccountRuntimeStatus": "models",
+    "BackendMode": "models",
+    "CheckMethod": "models",
+    "DetectionEvent": "models",
+    "DiscordBotConfig": "models",
+    "HeartbeatPayload": "models",
+    "JoinMode": "models",
+    "OptimizerConfig": "models",
+    "PotatoConfig": "models",
+    "ProcessSample": "models",
+    "RecoveryAction": "models",
+    "RecoveryDecision": "models",
+    "ServerConfig": "models",
+    "UnsetType": "models",
+    "WebhookConfig": "models",
+    "coalesce_unset": "models",
+    "is_set": "models",
+    "is_unset": "models",
+    "to_serializable": "models",
+    # optimizer
+    "get_android_id": "optimizer",
+    "set_android_id": "optimizer",
+    "set_freeform_multi_window": "optimizer",
+    # parsers
+    "parse_meminfo_percent": "parsers",
+    # screen_detector
+    "ScreenAnalysisResult": "screen_detector",
+    "analyze_roblox_screen": "screen_detector",
+    "decode_png_rgba": "screen_detector",
+    "encode_png_rgba": "screen_detector",
+    # setup_wizard
+    "EXECUTOR_PRESETS": "setup_wizard",
+    "auto_setup_config": "setup_wizard",
+    "deploy_lua_bridge": "setup_wizard",
+    "discover_executor_paths": "setup_wizard",
+    "read_bridge_template_text": "setup_wizard",
+    "render_customized_bridge_luau": "setup_wizard",
+    # termux_menu
+    "build_menu_status_header": "termux_menu",
+    "detect_magisk_permission_warning": "termux_menu",
+    "get_responsive_menu_width": "termux_menu",
+    "install_termux_boot_script": "termux_menu",
+    "install_termux_shortcut_and_alias": "termux_menu",
+    "read_tail_log_lines": "termux_menu",
+    "run_builtin_wakelock_loop": "termux_menu",
+    "run_quick_setup_wizard": "termux_menu",
+    "run_shouko_menu": "termux_menu",
+    "run_simple_menu": "termux_menu",
+    "run_termux_menu": "termux_menu",
+    "setup_shizuku_pair_in_termux": "termux_menu",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SUBMODULES:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is not None:
+        mod = importlib.import_module(f".{mod_name}", __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "AccountProfile",
@@ -174,6 +221,7 @@ __all__ = [
     "run_builtin_wakelock_loop",
     "run_quick_setup_wizard",
     "run_shouko_menu",
+    "run_simple_menu",
     "run_termux_menu",
     "save_config",
     "screen_detector",

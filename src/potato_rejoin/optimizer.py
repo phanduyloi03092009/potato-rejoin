@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import math
+import os
 import re
 import secrets
 import shlex
+import shutil
 from typing import Any, Optional
 
 from .launcher import validate_package_name
@@ -111,23 +114,73 @@ def validate_wm_density(density: int) -> int:
     return density
 
 
+def _step_ok(res: Any) -> bool:
+    return not getattr(res, "timed_out", False) and getattr(res, "returncode", 1) == 0
+
+
+def _step_detail(res: Any, fallback: str, *, ok: Optional[bool] = None) -> str:
+    stderr = (getattr(res, "stderr", "") or "").strip()
+    is_ok = _step_ok(res) if ok is None else ok
+    if is_ok:
+        return stderr or fallback
+    stdout = (getattr(res, "stdout", "") or "").strip()
+    return stderr or stdout or fallback
+
+
+def _is_valid_allowlisted_fflag_value(name: str, value: Any) -> bool:
+    if name.startswith("FFlag"):
+        return isinstance(value, bool)
+    if name.startswith("DFInt"):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, (bool, int, str))
+
+
+_GRAPHICS_BACKEND_FLAGS = (
+    "FFlagDebugGraphicsPreferOpenGL",
+    "FFlagDebugGraphicsPreferVulkan",
+)
+
+
 def filter_allowlisted_fflags(
     flags: Mapping[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Keep only allowlist-safe FFlags and report ignored/excluded flags with reasons."""
+    """Keep only allowlist-safe FFlags with valid types and report excluded flags with reasons."""
     accepted: dict[str, Any] = {}
     excluded: list[dict[str, str]] = []
+    active_gfx_flag: Optional[str] = None
 
     for key, value in flags.items():
         name = str(key).strip()
-        if name in ALLOWLIST_SAFE_FFLAGS:
-            accepted[name] = value
-        else:
+        if name not in ALLOWLIST_SAFE_FFLAGS:
             reason = IGNORED_NON_ALLOWLIST_FFLAGS.get(
                 name,
                 "Not in Potato Rejoin verified Fast Flag Allowlist; excluded to avoid ignored/unsafe config.",
             )
             excluded.append({"flag": name, "reason": reason})
+            continue
+        if not _is_valid_allowlisted_fflag_value(name, value):
+            excluded.append(
+                {
+                    "flag": name,
+                    "reason": f"Invalid value type for {name}: got {type(value).__name__} ({value!r}).",
+                }
+            )
+            continue
+        if name in _GRAPHICS_BACKEND_FLAGS and value is True:
+            if active_gfx_flag is not None and active_gfx_flag != name:
+                accepted.pop(active_gfx_flag, None)
+                excluded.append(
+                    {
+                        "flag": active_gfx_flag,
+                        "reason": f"Conflicting graphics backend flag overridden by {name}=True.",
+                    }
+                )
+            active_gfx_flag = name
+        elif name == active_gfx_flag and value is False:
+            active_gfx_flag = None
+        accepted[name] = value
 
     return accepted, excluded
 
@@ -158,7 +211,7 @@ def generate_allowlisted_fflags(
 def format_client_app_settings_json(flags: Mapping[str, Any]) -> str:
     """Serialize allowlist-safe FFlags to formatted JSON."""
     safe_flags, _ = filter_allowlisted_fflags(flags)
-    return json.dumps(safe_flags, indent=2, sort_keys=True) + "\n"
+    return json.dumps(safe_flags, indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
 def client_app_settings_paths(package_name: str = "com.roblox.client") -> dict[str, str]:
@@ -192,8 +245,14 @@ def restore_display(backend: Any) -> list[Any]:
 
 def set_animation_scales(backend: Any, scale: float = 0.0) -> list[Any]:
     """Set Android global animation scale keys (`window`, `transition`, `animator`)."""
-    if scale < 0 or scale > 10:
-        raise ValueError(f"Animation scale must be within 0..10, got {scale}")
+    if (
+        isinstance(scale, bool)
+        or not isinstance(scale, (int, float))
+        or not math.isfinite(scale)
+        or scale < 0
+        or scale > 10
+    ):
+        raise ValueError(f"Animation scale must be a finite number within 0..10, got {scale!r}")
     scale_str = "0" if scale == 0 else str(scale)
     results = []
     for key in ANIMATION_SCALE_KEYS:
@@ -218,6 +277,8 @@ def kill_background_processes(backend: Any):
 
 def trim_caches(backend: Any, threshold: str = "9999999999"):
     """Trigger Android PackageManager cache trimming (`pm trim-caches <bytes>`)."""
+    if not isinstance(threshold, str):
+        raise ValueError(f"Invalid trim_caches threshold: {threshold!r}")
     cleaned = threshold.strip().upper()
     if not _TRIM_THRESHOLD_RE.match(cleaned):
         raise ValueError(f"Invalid trim_caches threshold: {threshold!r}")
@@ -227,30 +288,39 @@ def trim_caches(backend: Any, threshold: str = "9999999999"):
 def clean_package_cache(backend: Any, package_name: str) -> OptimizationStepResult:
     """Safely clear Android app caches for `package_name` without touching WebView or prefs.
 
-    On Root (`can_access_appdata`), clears `/data/data/<pkg>/cache/*` and
-    `/data/data/<pkg>/code_cache/*` only (never touching `app_webview` or `shared_prefs`).
+    On Root (`can_access_appdata`), clears `/data/data/<pkg>/cache` and
+    `/data/data/<pkg>/code_cache` contents only (never touching `app_webview` or `shared_prefs`).
+    Uses `find -mindepth 1 -exec rm -rf {} +` when available to include dotfiles and avoid
+    `ARG_MAX`, falling back to `rm -rf <cache>/* <code_cache>/*`.
     On Shizuku/ADB (`can_force_stop`), falls back to `pm trim-caches`.
     """
     pkg = validate_package_name(package_name)
     if getattr(backend, "can_access_appdata", False):
         cache_dir = f"/data/data/{pkg}/cache"
         code_cache_dir = f"/data/data/{pkg}/code_cache"
+        q_cache = shlex.quote(cache_dir)
+        q_code_cache = shlex.quote(code_cache_dir)
         res = backend.run_shell(
-            f"rm -rf {shlex.quote(cache_dir)}/* {shlex.quote(code_cache_dir)}/*"
+            f"if command -v find >/dev/null 2>&1; then "
+            f"find {q_cache} {q_code_cache} -mindepth 1 -maxdepth 1 -exec rm -rf {{}} + 2>/dev/null "
+            f"|| rm -rf {q_cache}/* {q_code_cache}/*; "
+            f"else rm -rf {q_cache}/* {q_code_cache}/*; fi"
         )
+        ok = _step_ok(res)
         return OptimizationStepResult(
             step=f"clean_cache:{pkg}",
-            ok=(not getattr(res, "timed_out", False) and res.returncode == 0),
-            detail=res.stderr.strip() or f"cleared {cache_dir}/* and {code_cache_dir}/*",
+            ok=ok,
+            detail=_step_detail(res, f"cleared {cache_dir}/* and {code_cache_dir}/*", ok=ok),
             returncode=res.returncode,
         )
 
     if getattr(backend, "can_force_stop", False):
         res = trim_caches(backend)
+        ok = _step_ok(res)
         return OptimizationStepResult(
             step=f"clean_cache:{pkg}",
-            ok=(not getattr(res, "timed_out", False) and res.returncode == 0),
-            detail=res.stderr.strip() or "pm trim-caches 9999999999",
+            ok=ok,
+            detail=_step_detail(res, "pm trim-caches 9999999999", ok=ok),
             returncode=res.returncode,
         )
 
@@ -262,14 +332,65 @@ def clean_package_cache(backend: Any, package_name: str) -> OptimizationStepResu
     )
 
 
+def _is_local_termux_env() -> bool:
+    """Return True when the current Python process appears to run inside Termux."""
+    prefix = os.environ.get("PREFIX") or ""
+    return bool(
+        os.environ.get("TERMUX_VERSION")
+        or os.environ.get("TERMUX_APP__PACKAGE_NAME")
+        or os.environ.get("TERMUX_APP__APK_RELEASE")
+        or os.environ.get("TERMUX_APK_RELEASE")
+        or "com.termux" in prefix
+        or os.path.isdir("/data/data/com.termux/files/usr")
+    )
+
+
+def _find_local_termux_bin(cmd_name: str) -> Optional[str]:
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    candidates: list[str] = []
+    prefix = (os.environ.get("PREFIX") or "").strip()
+    if prefix:
+        candidates.append(os.path.join(prefix, "bin", cmd_name))
+    candidates.append(f"/data/data/com.termux/files/usr/bin/{cmd_name}")
+    for cand in candidates:
+        try:
+            if os.path.isfile(cand):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _run_termux_wakelock_cmd(backend: Any, cmd_name: str):
+    """Run `termux-wake-lock`/`termux-wake-unlock` directly under Termux UID when local.
+
+    Preserves `backend.run_shell(...)` for `MockBackend`, remote `AdbBackend`, non-Termux
+    environments, and custom test doubles, falling back to `backend.run_shell` if missing.
+    """
+    from .backends import RootBackend, ShizukuBackend, TermuxNonRootBackend, _exec_argv
+
+    if (
+        isinstance(backend, (RootBackend, ShizukuBackend, TermuxNonRootBackend))
+        and _is_local_termux_env()
+    ):
+        local_bin = _find_local_termux_bin(cmd_name)
+        if local_bin:
+            res = _exec_argv([local_bin], timeout=10.0)
+            if res.returncode not in (126, 127):
+                return res
+    return backend.run_shell(cmd_name)
+
+
 def acquire_wake_lock(backend: Any):
     """Acquire Termux partial CPU wake lock (`termux-wake-lock`) if supported."""
-    return backend.run_shell("termux-wake-lock")
+    return _run_termux_wakelock_cmd(backend, "termux-wake-lock")
 
 
 def release_wake_lock(backend: Any):
     """Release Termux partial CPU wake lock (`termux-wake-unlock`) if supported."""
-    return backend.run_shell("termux-wake-unlock")
+    return _run_termux_wakelock_cmd(backend, "termux-wake-unlock")
 
 
 def set_freeform_multi_window(
@@ -428,36 +549,54 @@ def deploy_allowlisted_fflags(
     package_names: Optional[Sequence[str]] = None,
 ) -> tuple[list[OptimizationStepResult], list[dict[str, str]]]:
     """Write allowlist-safe `ClientAppSettings.json` via Root appdata or `/data/local/tmp`."""
+    if isinstance(package_names, (str, bytes, bytearray)):
+        raise TypeError("package_names must be a sequence of package names, not a bare string")
+
     safe_flags, excluded = filter_allowlisted_fflags(flags)
     if not safe_flags:
         return [], excluded
 
-    payload_json = json.dumps(safe_flags, indent=2, sort_keys=True) + "\n"
+    payload_json = json.dumps(safe_flags, indent=2, sort_keys=True, allow_nan=False) + "\n"
     q_payload = shlex.quote(payload_json)
     steps: list[OptimizationStepResult] = []
 
     if getattr(backend, "can_access_appdata", False) and package_names:
         for pkg in package_names:
             target = client_app_settings_paths(pkg)["root_appdata"]
+            safe_pkg = validate_package_name(pkg)
             parent = target.rsplit("/", 1)[0]
-            cmd = f"mkdir -p {shlex.quote(parent)} && printf '%s' {q_payload} > {shlex.quote(target)}"
+            app_dir = f"/data/data/{safe_pkg}"
+            q_parent = shlex.quote(parent)
+            q_target = shlex.quote(target)
+            q_app = shlex.quote(app_dir)
+            cmd = (
+                f"mkdir -p {q_parent} && printf '%s' {q_payload} > {q_target} "
+                f"&& chmod 755 {q_parent} && chmod 644 {q_target}; "
+                f"rc=$?; if [ \"$rc\" = 0 ]; then "
+                f"_owner=$(stat -c '%u:%g' {q_app} 2>/dev/null || true); "
+                f"[ -n \"$_owner\" ] && chown \"$_owner\" {q_parent} {q_target} 2>/dev/null || true; "
+                f"fi; exit $rc"
+            )
             res = backend.run_shell(cmd)
+            ok = _step_ok(res)
             steps.append(
                 OptimizationStepResult(
-                    step=f"fflags:{pkg}",
-                    ok=(not res.timed_out and res.returncode == 0),
-                    detail=res.stderr.strip() or target,
+                    step=f"fflags:{safe_pkg}",
+                    ok=ok,
+                    detail=_step_detail(res, target, ok=ok),
                     returncode=res.returncode,
                 )
             )
     elif getattr(backend, "can_force_stop", False):
         target = "/data/local/tmp/ClientAppSettings.json"
-        res = backend.run_shell(f"printf '%s' {q_payload} > {shlex.quote(target)}")
+        q_target = shlex.quote(target)
+        res = backend.run_shell(f"printf '%s' {q_payload} > {q_target} && chmod 644 {q_target}")
+        ok = _step_ok(res)
         steps.append(
             OptimizationStepResult(
                 step="fflags:data_local_tmp",
-                ok=(not res.timed_out and res.returncode == 0),
-                detail=res.stderr.strip() or target,
+                ok=ok,
+                detail=_step_detail(res, target, ok=ok),
                 returncode=res.returncode,
             )
         )
@@ -485,56 +624,62 @@ def apply_optimizer(
 
     if config.wm_size:
         res = set_display_size(backend, config.wm_size)
+        ok = _step_ok(res)
         report.steps.append(
             OptimizationStepResult(
                 step="wm_size",
-                ok=(not res.timed_out and res.returncode == 0),
-                detail=res.stderr.strip() or config.wm_size,
+                ok=ok,
+                detail=_step_detail(res, config.wm_size, ok=ok),
                 returncode=res.returncode,
             )
         )
 
     if config.wm_density is not None:
         res = set_display_density(backend, config.wm_density)
+        ok = _step_ok(res)
         report.steps.append(
             OptimizationStepResult(
                 step="wm_density",
-                ok=(not res.timed_out and res.returncode == 0),
-                detail=res.stderr.strip() or str(config.wm_density),
+                ok=ok,
+                detail=_step_detail(res, str(config.wm_density), ok=ok),
                 returncode=res.returncode,
             )
         )
 
     if config.disable_animations:
         anim_results = disable_animations(backend)
-        failed = [r for r in anim_results if r.timed_out or r.returncode != 0]
+        failed = [r for r in anim_results if not _step_ok(r)]
         report.steps.append(
             OptimizationStepResult(
                 step="disable_animations",
                 ok=(len(failed) == 0),
-                detail=failed[0].stderr.strip() if failed else "animation scales -> 0",
+                detail=_step_detail(failed[0], "disable_animations failed", ok=False)
+                if failed
+                else "animation scales -> 0",
                 returncode=failed[0].returncode if failed else 0,
             )
         )
 
     if config.trim_caches:
         res = trim_caches(backend)
+        ok = _step_ok(res)
         report.steps.append(
             OptimizationStepResult(
                 step="trim_caches",
-                ok=(not res.timed_out and res.returncode == 0),
-                detail=res.stderr.strip() or "pm trim-caches",
+                ok=ok,
+                detail=_step_detail(res, "pm trim-caches", ok=ok),
                 returncode=res.returncode,
             )
         )
 
     if config.wake_lock:
         res = acquire_wake_lock(backend)
+        ok = _step_ok(res)
         report.steps.append(
             OptimizationStepResult(
                 step="wake_lock",
-                ok=(not res.timed_out and res.returncode == 0),
-                detail=res.stderr.strip() or "termux-wake-lock",
+                ok=ok,
+                detail=_step_detail(res, "termux-wake-lock", ok=ok),
                 returncode=res.returncode,
             )
         )
@@ -556,40 +701,65 @@ def restore_optimizer(
     config: Optional[OptimizerConfig] = None,
     *,
     restore_anim: bool = False,
+    force_display: bool = False,
 ) -> OptimizationReport:
     """Restore Android display defaults and release wake locks on shutdown."""
     report = OptimizationReport()
 
-    disp_results = restore_display(backend)
-    disp_failed = [r for r in disp_results if r.timed_out or r.returncode != 0]
-    report.steps.append(
-        OptimizationStepResult(
-            step="restore_display",
-            ok=(len(disp_failed) == 0),
-            detail=disp_failed[0].stderr.strip() if disp_failed else "wm size/density reset",
-            returncode=disp_failed[0].returncode if disp_failed else 0,
+    if config is None or force_display:
+        disp_results = restore_display(backend)
+        disp_detail = "wm size/density reset"
+    else:
+        reset_size = bool(config.wm_size)
+        reset_density = config.wm_density is not None
+        if reset_size and reset_density:
+            disp_results = restore_display(backend)
+            disp_detail = "wm size/density reset"
+        elif reset_size:
+            disp_results = [backend.run_shell("wm size reset")]
+            disp_detail = "wm size reset"
+        elif reset_density:
+            disp_results = [backend.run_shell("wm density reset")]
+            disp_detail = "wm density reset"
+        else:
+            disp_results = []
+            disp_detail = ""
+
+    if disp_results:
+        disp_failed = [r for r in disp_results if not _step_ok(r)]
+        report.steps.append(
+            OptimizationStepResult(
+                step="restore_display",
+                ok=(len(disp_failed) == 0),
+                detail=_step_detail(disp_failed[0], f"{disp_detail} failed", ok=False)
+                if disp_failed
+                else disp_detail,
+                returncode=disp_failed[0].returncode if disp_failed else 0,
+            )
         )
-    )
 
     if restore_anim or (config is not None and config.disable_animations):
         anim_results = restore_animations(backend)
-        anim_failed = [r for r in anim_results if r.timed_out or r.returncode != 0]
+        anim_failed = [r for r in anim_results if not _step_ok(r)]
         report.steps.append(
             OptimizationStepResult(
                 step="restore_animations",
                 ok=(len(anim_failed) == 0),
-                detail=anim_failed[0].stderr.strip() if anim_failed else "animation scales -> 1",
+                detail=_step_detail(anim_failed[0], "restore_animations failed", ok=False)
+                if anim_failed
+                else "animation scales -> 1",
                 returncode=anim_failed[0].returncode if anim_failed else 0,
             )
         )
 
     if config is None or config.wake_lock:
         res = release_wake_lock(backend)
+        ok = _step_ok(res)
         report.steps.append(
             OptimizationStepResult(
                 step="wake_unlock",
-                ok=(not res.timed_out and res.returncode == 0),
-                detail=res.stderr.strip() or "termux-wake-unlock",
+                ok=ok,
+                detail=_step_detail(res, "termux-wake-unlock", ok=ok),
                 returncode=res.returncode,
             )
         )

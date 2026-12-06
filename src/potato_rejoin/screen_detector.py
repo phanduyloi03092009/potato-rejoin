@@ -4,13 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import hashlib
+import io
 import struct
 import zlib
 from typing import Optional, Union
 
+try:
+    from PIL import Image as _PIL_IMAGE  # type: ignore[import-not-found]
+except ImportError:
+    _PIL_IMAGE = None
+
 PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
 _MAX_PNG_DIMENSION: int = 16384
 _MAX_PNG_PIXELS: int = 32_000_000
+FrameDigest = tuple[int, int, bytes]
 
 
 @dataclass(slots=True)
@@ -42,12 +50,126 @@ def _paeth_predictor(a: int, b: int, c: int) -> int:
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
-    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    crc = zlib.crc32(data, zlib.crc32(chunk_type)) & 0xFFFFFFFF
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _decode_png_rgb_pure(
+    width: int,
+    height: int,
+    color_type: int,
+    idat_parts: Sequence[Union[bytes, memoryview]],
+) -> tuple[int, int, bytearray]:
+    """Pure-stdlib bounded zlib inflate + scanline unfilter with reused row buffers."""
+    bpp = 3 if color_type == 2 else 4
+    row_bytes = width * bpp
+    expected_len = height * (1 + row_bytes)
+    limit = expected_len + 1
+    try:
+        decomp = zlib.decompressobj()
+        chunks: list[bytes] = []
+        total = 0
+        for part in idat_parts:
+            remaining = limit - total
+            if remaining <= 0:
+                raise ValueError(
+                    f"PNG decompressed byte length exceeds expected {expected_len}"
+                )
+            out = decomp.decompress(part, remaining)
+            if out:
+                chunks.append(out)
+                total += len(out)
+            if total > expected_len or decomp.unconsumed_tail:
+                raise ValueError(
+                    f"PNG decompressed byte length exceeds expected {expected_len}"
+                )
+        if not decomp.eof:
+            tail = decomp.flush()
+            if tail:
+                chunks.append(tail)
+                total += len(tail)
+        if not decomp.eof:
+            raise ValueError("Truncated PNG zlib stream")
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    except zlib.error as exc:
+        raise ValueError(f"Corrupted PNG zlib stream: {exc}") from exc
+
+    if len(raw) != expected_len:
+        raise ValueError(
+            f"PNG decompressed byte length mismatch: expected {expected_len}, got {len(raw)}"
+        )
+
+    prev = bytearray(row_bytes)
+    curr = bytearray(row_bytes)
+    rgb_stride = width * 3
+    rgb_buf = bytearray(height * rgb_stride)
+    step_row = 1 + row_bytes
+
+    for y in range(height):
+        row_start = y * step_row
+        ftype = raw[row_start]
+        data_start = row_start + 1
+        scanline = raw[data_start : data_start + row_bytes]
+
+        if ftype == 0:
+            curr[:] = scanline
+        elif ftype == 1:
+            curr[:bpp] = scanline[:bpp]
+            for i in range(bpp, row_bytes):
+                curr[i] = (scanline[i] + curr[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(row_bytes):
+                curr[i] = (scanline[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(bpp):
+                curr[i] = (scanline[i] + (prev[i] >> 1)) & 0xFF
+            for i in range(bpp, row_bytes):
+                curr[i] = (scanline[i] + ((curr[i - bpp] + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(bpp):
+                curr[i] = (scanline[i] + prev[i]) & 0xFF
+            for i in range(bpp, row_bytes):
+                a = curr[i - bpp]
+                b = prev[i]
+                c = prev[i - bpp]
+                p = a + b - c
+                pa = p - a
+                if pa < 0:
+                    pa = -pa
+                pb = p - b
+                if pb < 0:
+                    pb = -pb
+                pc = p - c
+                if pc < 0:
+                    pc = -pc
+                if pa <= pb and pa <= pc:
+                    pred = a
+                elif pb <= pc:
+                    pred = b
+                else:
+                    pred = c
+                curr[i] = (scanline[i] + pred) & 0xFF
+        else:
+            raise ValueError(f"Unsupported PNG filter type: {ftype}")
+
+        out_start = y * rgb_stride
+        out_end = out_start + rgb_stride
+        if bpp == 3:
+            rgb_buf[out_start:out_end] = curr
+        else:
+            rgb_buf[out_start:out_end:3] = curr[0::4]
+            rgb_buf[out_start + 1 : out_end : 3] = curr[1::4]
+            rgb_buf[out_start + 2 : out_end : 3] = curr[2::4]
+
+        prev, curr = curr, prev
+
+    return width, height, rgb_buf
 
 
 def _decode_png_rgb_bytearray(
     png_bytes: Union[bytes, bytearray, memoryview],
+    *,
+    _use_pil: bool = True,
 ) -> tuple[int, int, bytearray]:
     """Decode an 8-bit PNG (color type 2 RGB or 6 RGBA, filters 0..4) into packed RGB bytes."""
     if not isinstance(png_bytes, (bytes, bytearray, memoryview)):
@@ -62,12 +184,12 @@ def _decode_png_rgb_bytearray(
     width = 0
     height = 0
     color_type = 0
-    idat_parts: list[bytes] = []
+    idat_parts: list[memoryview] = []
 
     while offset < len(data):
         if offset + 12 > len(data):
             raise ValueError("Truncated PNG chunk header")
-        (length,) = struct.unpack(">I", data[offset : offset + 4])
+        (length,) = struct.unpack_from(">I", data, offset)
         chunk_type = bytes(data[offset + 4 : offset + 8])
         data_start = offset + 8
         data_end = data_start + length
@@ -75,17 +197,17 @@ def _decode_png_rgb_bytearray(
         if crc_end > len(data):
             raise ValueError(f"Truncated PNG chunk {chunk_type!r}")
 
-        chunk_data = bytes(data[data_start:data_end])
-        (expected_crc,) = struct.unpack(">I", data[data_end:crc_end])
-        actual_crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+        chunk_mv = data[data_start:data_end]
+        (expected_crc,) = struct.unpack_from(">I", data, data_end)
+        actual_crc = zlib.crc32(chunk_mv, zlib.crc32(chunk_type)) & 0xFFFFFFFF
         if actual_crc != expected_crc:
             raise ValueError(f"PNG CRC mismatch in chunk {chunk_type!r}")
 
         if not seen_ihdr:
             if chunk_type != b"IHDR" or length != 13:
                 raise ValueError("PNG must start with valid 13-byte IHDR chunk")
-            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
-                ">IIBBBBB", chunk_data
+            width, height, bit_depth, color_type, compression, filter_method, interlace = (
+                struct.unpack_from(">IIBBBBB", chunk_mv, 0)
             )
             if width <= 0 or height <= 0:
                 raise ValueError(f"Invalid PNG dimensions: {width}x{height}")
@@ -112,7 +234,7 @@ def _decode_png_rgb_bytearray(
             if chunk_type == b"IHDR":
                 raise ValueError("Duplicate IHDR chunk")
             if chunk_type == b"IDAT":
-                idat_parts.append(chunk_data)
+                idat_parts.append(chunk_mv)
             elif chunk_type == b"IEND":
                 if length != 0:
                     raise ValueError("Non-empty IEND chunk")
@@ -123,66 +245,27 @@ def _decode_png_rgb_bytearray(
     if not seen_ihdr or not seen_iend or not idat_parts:
         raise ValueError("Missing required PNG IHDR, IDAT, or IEND chunk")
 
-    try:
-        raw = zlib.decompress(b"".join(idat_parts))
-    except zlib.error as exc:
-        raise ValueError(f"Corrupted PNG zlib stream: {exc}") from exc
+    if _use_pil and _PIL_IMAGE is not None:
+        bomb_err = getattr(_PIL_IMAGE, "DecompressionBombError", ())
+        try:
+            with _PIL_IMAGE.open(io.BytesIO(png_bytes)) as img:
+                img.load()
+                if img.size != (width, height):
+                    raise ValueError(
+                        f"PNG decoded size mismatch: expected {width}x{height}, got {img.size[0]}x{img.size[1]}"
+                    )
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                raw_rgb = img.tobytes()
+            if len(raw_rgb) != width * height * 3:
+                raise ValueError("PNG decoded RGB byte length mismatch")
+            return width, height, bytearray(raw_rgb)
+        except bomb_err:
+            pass
+        except (OSError, SyntaxError, ValueError, zlib.error, EOFError) as exc:
+            raise ValueError(f"Corrupted PNG image stream: {exc}") from exc
 
-    bpp = 3 if color_type == 2 else 4
-    row_bytes = width * bpp
-    expected_len = height * (1 + row_bytes)
-    if len(raw) != expected_len:
-        raise ValueError(
-            f"PNG decompressed byte length mismatch: expected {expected_len}, got {len(raw)}"
-        )
-
-    prev = bytearray(row_bytes)
-    rgb_buf = bytearray(width * height * 3)
-    raw_mv = memoryview(raw)
-
-    for y in range(height):
-        row_start = y * (1 + row_bytes)
-        ftype = raw[row_start]
-        scanline = raw_mv[row_start + 1 : row_start + 1 + row_bytes]
-
-        if ftype == 0:
-            curr = bytearray(scanline)
-        elif ftype == 1:
-            curr = bytearray(row_bytes)
-            for i in range(row_bytes):
-                left = curr[i - bpp] if i >= bpp else 0
-                curr[i] = (scanline[i] + left) & 0xFF
-        elif ftype == 2:
-            curr = bytearray(row_bytes)
-            for i in range(row_bytes):
-                curr[i] = (scanline[i] + prev[i]) & 0xFF
-        elif ftype == 3:
-            curr = bytearray(row_bytes)
-            for i in range(row_bytes):
-                left = curr[i - bpp] if i >= bpp else 0
-                curr[i] = (scanline[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif ftype == 4:
-            curr = bytearray(row_bytes)
-            for i in range(row_bytes):
-                a = curr[i - bpp] if i >= bpp else 0
-                b = prev[i]
-                c = prev[i - bpp] if i >= bpp else 0
-                curr[i] = (scanline[i] + _paeth_predictor(a, b, c)) & 0xFF
-        else:
-            raise ValueError(f"Unsupported PNG filter type: {ftype}")
-
-        out_start = y * width * 3
-        out_end = out_start + width * 3
-        if bpp == 3:
-            rgb_buf[out_start:out_end] = curr
-        else:
-            rgb_buf[out_start:out_end:3] = curr[0::4]
-            rgb_buf[out_start + 1 : out_end : 3] = curr[1::4]
-            rgb_buf[out_start + 2 : out_end : 3] = curr[2::4]
-
-        prev = curr
-
-    return width, height, rgb_buf
+    return _decode_png_rgb_pure(width, height, color_type, idat_parts)
 
 
 def decode_png_rgba(
@@ -321,24 +404,27 @@ def _is_roblox_blue_button_pixel(r: int, g: int, b: int) -> bool:
     return b >= 185 and (b - r) >= 100 and r <= 90 and g >= 70
 
 
-def analyze_roblox_screen(
-    png_bytes: Union[bytes, bytearray, memoryview],
-    prev_png_bytes: Optional[Union[bytes, bytearray, memoryview]] = None,
+def _compute_rgb_digest(
+    width: int,
+    height: int,
+    rgb: Union[bytes, bytearray, memoryview],
+) -> FrameDigest:
+    """Compute a compact `(width, height, blake2b_16)` digest of packed RGB pixels."""
+    return (width, height, hashlib.blake2b(rgb, digest_size=16).digest())
+
+
+def _analyze_rgb_buffer(
+    width: int,
+    height: int,
+    rgb: Union[bytes, bytearray],
+    *,
+    frozen_frame: bool,
 ) -> ScreenAnalysisResult:
-    """Detect Roblox disconnect modals, black/blank screens, and frozen frames."""
-    width, height, rgb = _decode_png_rgb_bytearray(png_bytes)
-
-    frozen_frame = False
-    if prev_png_bytes is not None:
-        if bytes(png_bytes) == bytes(prev_png_bytes):
-            frozen_frame = True
-        else:
-            pw, ph, prev_rgb = _decode_png_rgb_bytearray(prev_png_bytes)
-            frozen_frame = pw == width and ph == height and prev_rgb == rgb
-
+    """Analyze a decoded packed RGB buffer for disconnect modals and blank screens."""
     step_x = max(1, width // 320)
     step_y = max(1, height // 320)
     stride = width * 3
+    step_x3 = step_x * 3
 
     # 1. Global screen blank / black-screen check
     global_count = 0
@@ -348,17 +434,18 @@ def analyze_roblox_screen(
 
     for y in range(0, height, step_y):
         row_off = y * stride
-        for x in range(0, width, step_x):
-            idx = row_off + x * 3
-            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+        row_end = row_off + stride
+        for idx in range(row_off, row_end, step_x3):
+            r = rgb[idx]
+            g = rgb[idx + 1]
+            b = rgb[idx + 2]
             global_count += 1
-            if max(r, g, b) <= 20:
+            if r <= 20 and g <= 20 and b <= 20:
                 dark_black_count += 1
-            if (
-                abs(r - first_r) <= 4
-                and abs(g - first_g) <= 4
-                and abs(b - first_b) <= 4
-            ):
+            dr = r - first_r
+            dg = g - first_g
+            db = b - first_b
+            if -4 <= dr <= 4 and -4 <= dg <= 4 and -4 <= db <= 4:
                 uniform_count += 1
 
     black_or_blank = (
@@ -384,38 +471,53 @@ def analyze_roblox_screen(
     ys_grid = list(range(roi_y0, roi_y1, roi_step_y))
     n_cols = max(1, len(xs_grid))
     n_rows = max(1, len(ys_grid))
+    roi_step_x3 = roi_step_x * 3
+    roi_x0_3 = roi_x0 * 3
+    roi_len_cols = len(xs_grid)
 
-    roi_total = 0
+    roi_total = roi_len_cols * len(ys_grid)
     modal_card_hits = 0
     tight_card_hits = 0
     text_hits = 0
-    row_modal_counts: dict[int, int] = {}
-    col_modal_counts: dict[int, int] = {x: 0 for x in xs_grid}
+    row_modal_counts: list[int] = [0] * len(ys_grid)
+    col_modal_counts: list[int] = [0] * roi_len_cols
 
-    for y in ys_grid:
-        row_off = y * stride
+    for row_i, y in enumerate(ys_grid):
+        idx = y * stride + roi_x0_3
         row_hits = 0
-        for x in xs_grid:
-            idx = row_off + x * 3
-            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
-            roi_total += 1
-            if _is_modal_card_pixel(r, g, b):
-                modal_card_hits += 1
-                row_hits += 1
-                col_modal_counts[x] += 1
-                if _is_tight_modal_card_pixel(r, g, b):
-                    tight_card_hits += 1
-            elif y < text_y1 and _is_bright_white_pixel(r, g, b):
+        check_text = y < text_y1
+        for col_i in range(roi_len_cols):
+            r = rgb[idx]
+            g = rgb[idx + 1]
+            b = rgb[idx + 2]
+            idx += roi_step_x3
+            hi = r if r >= g else g
+            if b > hi:
+                hi = b
+            lo = r if r <= g else g
+            if b < lo:
+                lo = b
+            spread = hi - lo
+            if spread <= 20:
+                s = r + g + b
+                if 66 <= s <= 246:
+                    modal_card_hits += 1
+                    row_hits += 1
+                    col_modal_counts[col_i] += 1
+                    if spread <= 12 and 75 <= s <= 225:
+                        tight_card_hits += 1
+                    continue
+            if check_text and r >= 195 and g >= 195 and b >= 195 and spread <= 35:
                 text_hits += 1
-        row_modal_counts[y] = row_hits
+        row_modal_counts[row_i] = row_hits
 
-    card_ys = [y for y, cnt in row_modal_counts.items() if (cnt / n_cols) >= 0.15]
-    card_xs = [x for x, cnt in col_modal_counts.items() if (cnt / n_rows) >= 0.15]
+    card_ys = [ys_grid[i] for i, cnt in enumerate(row_modal_counts) if (cnt / n_cols) >= 0.15]
+    card_xs = [xs_grid[i] for i, cnt in enumerate(col_modal_counts) if (cnt / n_rows) >= 0.15]
 
-    card_x0 = min(card_xs) if card_xs else roi_x0
-    card_x1 = (max(card_xs) + roi_step_x) if card_xs else roi_x1
-    card_y0 = min(card_ys) if card_ys else roi_y0
-    card_y1 = (max(card_ys) + roi_step_y) if card_ys else roi_y1
+    card_x0 = card_xs[0] if card_xs else roi_x0
+    card_x1 = (card_xs[-1] + roi_step_x) if card_xs else roi_x1
+    card_y0 = card_ys[0] if card_ys else roi_y0
+    card_y1 = (card_ys[-1] + roi_step_y) if card_ys else roi_y1
 
     btn_x0 = max(roi_x0, card_x0)
     btn_x1 = min(roi_x1, max(btn_x0 + 1, card_x1))
@@ -428,13 +530,25 @@ def analyze_roblox_screen(
 
     btn_xs_grid = list(range(btn_x0, btn_x1, roi_step_x))
     btn_cols_per_row = max(1, len(btn_xs_grid))
+    btn_x0_3 = btn_x0 * 3
     for y in range(btn_y0, btn_y1, roi_step_y):
-        row_off = y * stride
+        idx = y * stride + btn_x0_3
         row_xs: list[int] = []
         for x in btn_xs_grid:
-            idx = row_off + x * 3
-            r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
-            if _is_bright_white_pixel(r, g, b) or _is_roblox_blue_button_pixel(r, g, b):
+            r = rgb[idx]
+            g = rgb[idx + 1]
+            b = rgb[idx + 2]
+            idx += roi_step_x3
+            is_white = False
+            if r >= 195 and g >= 195 and b >= 195:
+                hi = r if r >= g else g
+                if b > hi:
+                    hi = b
+                lo = r if r <= g else g
+                if b < lo:
+                    lo = b
+                is_white = (hi - lo) <= 35
+            if is_white or (b >= 185 and (b - r) >= 100 and r <= 90 and g >= 70):
                 row_xs.append(x)
                 all_btn_points.append((x, y))
         if row_xs:
@@ -511,6 +625,42 @@ def analyze_roblox_screen(
         suggested_tap_xy=suggested_tap_xy,
         reason="; ".join(reasons),
     )
+
+
+def _analyze_roblox_screen_with_digest(
+    png_bytes: Union[bytes, bytearray, memoryview],
+    *,
+    prev_digest: Optional[FrameDigest] = None,
+    out_digest: Optional[list[FrameDigest]] = None,
+) -> tuple[ScreenAnalysisResult, FrameDigest]:
+    """Internal helper returning `(analysis, (width, height, blake2b_16))` without double-decoding."""
+    width, height, rgb = _decode_png_rgb_bytearray(png_bytes)
+    curr_digest = _compute_rgb_digest(width, height, rgb)
+    if out_digest is not None:
+        out_digest.clear()
+        out_digest.append(curr_digest)
+    frozen_frame = prev_digest is not None and curr_digest == prev_digest
+    return _analyze_rgb_buffer(width, height, rgb, frozen_frame=frozen_frame), curr_digest
+
+
+def analyze_roblox_screen(
+    png_bytes: Union[bytes, bytearray, memoryview],
+    prev_png_bytes: Optional[Union[bytes, bytearray, memoryview]] = None,
+) -> ScreenAnalysisResult:
+    """Detect Roblox disconnect modals, black/blank screens, and frozen frames."""
+    width, height, rgb = _decode_png_rgb_bytearray(png_bytes)
+
+    frozen_frame = False
+    if prev_png_bytes is not None:
+        if not isinstance(prev_png_bytes, (bytes, bytearray, memoryview)):
+            raise ValueError("prev_png_bytes must be bytes-like")
+        if memoryview(png_bytes) == memoryview(prev_png_bytes):
+            frozen_frame = True
+        else:
+            pw, ph, prev_rgb = _decode_png_rgb_bytearray(prev_png_bytes)
+            frozen_frame = pw == width and ph == height and prev_rgb == rgb
+
+    return _analyze_rgb_buffer(width, height, rgb, frozen_frame=frozen_frame)
 
 
 __all__ = [

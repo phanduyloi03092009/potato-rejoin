@@ -7,23 +7,32 @@ cleanly on Termux ARM64 and Windows without native dependencies.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import IntEnum
+import hashlib
+import http.client
 import json
+import math
+import random
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 DEFAULT_USERS_BASE_URL = "https://users.roblox.com"
 DEFAULT_PRESENCE_BASE_URL = "https://presence.roblox.com"
 DEFAULT_GAMES_BASE_URL = "https://games.roblox.com"
 DEFAULT_APIS_BASE_URL = "https://apis.roblox.com"
 DEFAULT_USER_AGENT = "PotatoRejoin/1.0"
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_ERROR_BYTES = 64 * 1024
+_DEFAULT_CSRF_CACHE_MAX_ENTRIES = 64
 
 
 class RobloxApiError(Exception):
@@ -66,7 +75,7 @@ class PresenceType(IntEnum):
     INVISIBLE = 4
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PresenceInfo:
     """Parsed presence entry from POST /v1/presence/users."""
 
@@ -82,7 +91,7 @@ class PresenceInfo:
     raw: dict[str, Any]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PublicServerInfo:
     """Parsed public server entry from GET /v1/games/{placeId}/servers/Public."""
 
@@ -105,7 +114,7 @@ class PublicServerInfo:
         return max(0, self.max_players - self.playing)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ResolvedShareLink:
     """Parsed response from POST /sharelinks/v1/resolve-link."""
 
@@ -120,7 +129,7 @@ class ResolvedShareLink:
     raw: dict[str, Any]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _HttpResponse:
     status: int
     headers: dict[str, str]
@@ -129,6 +138,8 @@ class _HttpResponse:
 
 def _normalize_cookie_header(cookie: str) -> str:
     """Validate and format a .ROBLOSECURITY cookie header value."""
+    if not isinstance(cookie, str):
+        raise AuthInvalidError("Missing .ROBLOSECURITY cookie", status_code=401)
     cleaned = cookie.strip()
     if not cleaned:
         raise AuthInvalidError("Missing .ROBLOSECURITY cookie", status_code=401)
@@ -136,8 +147,30 @@ def _normalize_cookie_header(cookie: str) -> str:
         value = cleaned[len(".ROBLOSECURITY=") :].strip()
         if not value:
             raise AuthInvalidError("Empty .ROBLOSECURITY cookie", status_code=401)
-        return f".ROBLOSECURITY={value}"
-    return f".ROBLOSECURITY={cleaned}"
+    else:
+        value = cleaned
+    if any(ord(ch) < 32 or ord(ch) >= 127 for ch in value):
+        raise AuthInvalidError(
+            "Invalid control or non-ASCII characters in .ROBLOSECURITY cookie",
+            status_code=401,
+        )
+    return f".ROBLOSECURITY={value}"
+
+
+def _scrub_cookie_headers_from_text(text: str, headers: Mapping[str, str] | None) -> str:
+    if not text or not headers:
+        return text
+    cleaned = text
+    for key, val in headers.items():
+        if key.lower() == "cookie" and val:
+            cleaned = cleaned.replace(val, "<redacted>")
+            if val.startswith(".ROBLOSECURITY="):
+                raw_tok = val[len(".ROBLOSECURITY=") :]
+                if raw_tok:
+                    cleaned = cleaned.replace(raw_tok, "<redacted>")
+        elif key.lower() == "x-csrf-token" and val:
+            cleaned = cleaned.replace(val, "<redacted>")
+    return cleaned
 
 
 def _parse_optional_int(value: Any) -> int | None:
@@ -145,20 +178,21 @@ def _parse_optional_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
     return None
 
 
 def _parse_optional_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
     try:
-        return float(str(value))
+        parsed = float(value) if isinstance(value, (int, float)) else float(str(value))
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _parse_optional_str(value: Any) -> str | None:
@@ -176,16 +210,17 @@ def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
-def _parse_retry_after(raw_value: str | None, *, default_delay: float, max_delay: float) -> float:
-    """Parse HTTP Retry-After (seconds or HTTP-date) clamped to [0, max_delay]."""
+def _parse_explicit_retry_after(raw_value: str | None, *, max_delay: float) -> float | None:
+    """Parse an explicit HTTP Retry-After header, or return None if absent/invalid."""
     if raw_value is None:
-        return min(max(default_delay, 0.0), max_delay)
+        return None
     text = raw_value.strip()
     if not text:
-        return min(max(default_delay, 0.0), max_delay)
+        return None
     try:
         seconds = float(text)
-        return min(max(seconds, 0.0), max_delay)
+        if math.isfinite(seconds):
+            return min(max(seconds, 0.0), max_delay)
     except ValueError:
         pass
     try:
@@ -193,9 +228,101 @@ def _parse_retry_after(raw_value: str | None, *, default_delay: float, max_delay
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         delta = (dt - datetime.now(timezone.utc)).total_seconds()
-        return min(max(delta, 0.0), max_delay)
+        if math.isfinite(delta):
+            return min(max(delta, 0.0), max_delay)
     except (TypeError, ValueError):
-        return min(max(default_delay, 0.0), max_delay)
+        pass
+    return None
+
+
+def _parse_retry_after(raw_value: str | None, *, default_delay: float, max_delay: float) -> float:
+    """Parse HTTP Retry-After (seconds or HTTP-date) clamped to [0, max_delay]."""
+    explicit = _parse_explicit_retry_after(raw_value, max_delay=max_delay)
+    if explicit is not None:
+        return explicit
+    return min(max(default_delay, 0.0), max_delay)
+
+
+def _apply_retry_jitter(delay: float, max_delay: float) -> float:
+    """Apply bounded +-25% jitter to computed retry delays."""
+    if delay <= 0.0 or max_delay <= 0.0:
+        return 0.0
+    jittered = delay * random.uniform(0.75, 1.25)
+    return min(max(jittered, 0.0), max_delay)
+
+
+def _is_gzip_content_encoding(headers: Mapping[str, str]) -> bool:
+    raw = _get_header_ci(headers, "content-encoding")
+    if not raw:
+        return False
+    tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    return bool(tokens) and tokens[-1] in ("gzip", "x-gzip")
+
+
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int, *, truncate: bool = False) -> bytes:
+    """Safely decompress gzip bytes with a hard output size cap against zip bombs."""
+    if not raw:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    remaining = raw
+    limit = max_bytes if truncate else max_bytes + 1
+    while remaining:
+        if truncate and total >= max_bytes:
+            return b"".join(chunks)[:max_bytes]
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        part = dec.decompress(remaining, limit - total)
+        if part:
+            chunks.append(part)
+            total += len(part)
+        if total > max_bytes or dec.unconsumed_tail:
+            if truncate:
+                return b"".join(chunks)[:max_bytes]
+            raise RobloxApiError(f"Decompressed gzip response exceeded {max_bytes} bytes limit")
+        tail = dec.flush()
+        if tail:
+            chunks.append(tail)
+            total += len(tail)
+            if total > max_bytes:
+                if truncate:
+                    return b"".join(chunks)[:max_bytes]
+                raise RobloxApiError(f"Decompressed gzip response exceeded {max_bytes} bytes limit")
+        if not dec.eof:
+            if truncate:
+                break
+            raise zlib.error("Truncated gzip response stream")
+        remaining = dec.unused_data
+    return b"".join(chunks)
+
+
+def _decode_response_body(
+    raw: bytes,
+    headers: Mapping[str, str],
+    *,
+    max_bytes: int,
+    status_code: int,
+    is_error: bool,
+) -> str:
+    payload = raw
+    if payload and _is_gzip_content_encoding(headers):
+        try:
+            payload = _decompress_gzip_bounded(payload, max_bytes, truncate=is_error)
+        except RobloxApiError as exc:
+            if exc.status_code is None:
+                raise RobloxApiError(
+                    exc.message,
+                    status_code=status_code,
+                    headers=headers,
+                ) from exc
+            raise
+        except (zlib.error, OSError, EOFError) as exc:
+            if not is_error:
+                raise RobloxApiError(
+                    f"Invalid gzip response body (HTTP {status_code}): {exc}",
+                    status_code=status_code,
+                    headers=headers,
+                ) from exc
+    return payload.decode("utf-8", errors="replace")
 
 
 class _BaseRobloxClient:
@@ -212,15 +339,22 @@ class _BaseRobloxClient:
         user_agent: str = DEFAULT_USER_AGENT,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
-        if max_retries < 0:
+        timeout_val = float(timeout)
+        backoff_val = float(backoff_base_sec)
+        max_retry_val = float(max_retry_after_sec)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError("timeout must be a positive finite number")
+        if isinstance(max_retries, bool) or int(max_retries) < 0:
             raise ValueError("max_retries must be >= 0")
+        if not math.isfinite(backoff_val) or backoff_val < 0:
+            raise ValueError("backoff_base_sec must be a finite number >= 0")
+        if not math.isfinite(max_retry_val) or max_retry_val < 0:
+            raise ValueError("max_retry_after_sec must be a finite number >= 0")
         self.base_url = base_url.rstrip("/")
-        self.timeout = float(timeout)
+        self.timeout = timeout_val
         self.max_retries = int(max_retries)
-        self.backoff_base_sec = float(backoff_base_sec)
-        self.max_retry_after_sec = float(max_retry_after_sec)
+        self.backoff_base_sec = backoff_val
+        self.max_retry_after_sec = max_retry_val
         self.user_agent = user_agent
         self._sleep = sleep_fn
 
@@ -245,6 +379,7 @@ class _BaseRobloxClient:
 
         req_headers: dict[str, str] = {
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "User-Agent": self.user_agent,
         }
         if headers:
@@ -259,13 +394,43 @@ class _BaseRobloxClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp_headers = {k: v for k, v in resp.headers.items()}
-                body_text = resp.read().decode("utf-8", errors="replace")
-                return _HttpResponse(status=int(resp.status), headers=resp_headers, body=body_text)
+                status = int(resp.status)
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                    raise RobloxApiError(
+                        f"Response body exceeded {_MAX_RESPONSE_BYTES} bytes on {method} {path}",
+                        status_code=status,
+                        headers=resp_headers,
+                    )
+                remaining_len = getattr(resp, "length", None)
+                if (
+                    not getattr(resp, "chunked", False)
+                    and isinstance(remaining_len, int)
+                    and not isinstance(remaining_len, bool)
+                    and remaining_len > 0
+                ):
+                    raise http.client.IncompleteRead(raw_bytes, remaining_len)
+                body_text = _decode_response_body(
+                    raw_bytes,
+                    resp_headers,
+                    max_bytes=_MAX_RESPONSE_BYTES,
+                    status_code=status,
+                    is_error=False,
+                )
+                return _HttpResponse(status=status, headers=resp_headers, body=body_text)
         except urllib.error.HTTPError as err:
             try:
                 err_headers = {k: v for k, v in err.headers.items()} if err.headers else {}
-                err_body = err.read().decode("utf-8", errors="replace")
-                return _HttpResponse(status=int(err.code), headers=err_headers, body=err_body)
+                status = int(err.code)
+                err_raw = err.read(_MAX_ERROR_BYTES)
+                err_body = _decode_response_body(
+                    err_raw,
+                    err_headers,
+                    max_bytes=_MAX_ERROR_BYTES,
+                    status_code=status,
+                    is_error=True,
+                )
+                return _HttpResponse(status=status, headers=err_headers, body=err_body)
             finally:
                 err.close()
 
@@ -279,14 +444,18 @@ class _BaseRobloxClient:
         json_body: Any = None,
         retry_403_csrf: bool = False,
         csrf_holder: _CsrfTokenCache | None = None,
+        csrf_key: str = "",
     ) -> Any:
         attempt = 0
         csrf_refreshed = False
+        override_csrf: str | None = None
 
         while True:
             req_headers = dict(headers) if headers else {}
-            if csrf_holder is not None:
-                token = csrf_holder.get()
+            if override_csrf is not None:
+                req_headers["X-CSRF-TOKEN"] = override_csrf
+            elif csrf_holder is not None:
+                token = csrf_holder.get(csrf_key)
                 if token:
                     req_headers["X-CSRF-TOKEN"] = token
 
@@ -298,14 +467,19 @@ class _BaseRobloxClient:
                     headers=req_headers,
                     json_body=json_body,
                 )
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
                 if attempt < self.max_retries:
-                    delay = min(self.backoff_base_sec * (2**attempt), self.max_retry_after_sec)
+                    raw_delay = min(
+                        self.backoff_base_sec * (2 ** min(attempt, 30)),
+                        self.max_retry_after_sec,
+                    )
+                    delay = _apply_retry_jitter(raw_delay, self.max_retry_after_sec)
                     if delay > 0:
                         self._sleep(delay)
                     attempt += 1
                     continue
-                raise RobloxApiError(f"Network error calling {method} {path}: {exc}") from exc
+                safe_exc = _scrub_cookie_headers_from_text(str(exc), req_headers)
+                raise RobloxApiError(f"Network error calling {method} {path}: {safe_exc}") from exc
 
             if 200 <= resp.status < 300:
                 if not resp.body.strip():
@@ -329,10 +503,16 @@ class _BaseRobloxClient:
                 )
 
             if resp.status == 403 and retry_403_csrf:
-                new_csrf = _get_header_ci(resp.headers, "x-csrf-token")
-                if new_csrf and not csrf_refreshed:
+                raw_csrf = _get_header_ci(resp.headers, "x-csrf-token")
+                new_csrf = raw_csrf.strip() if isinstance(raw_csrf, str) else ""
+                if (
+                    new_csrf
+                    and not any(ord(ch) < 32 or ord(ch) >= 127 for ch in new_csrf)
+                    and not csrf_refreshed
+                ):
+                    override_csrf = new_csrf
                     if csrf_holder is not None:
-                        csrf_holder.set(new_csrf)
+                        csrf_holder.set(new_csrf, csrf_key)
                     csrf_refreshed = True
                     continue
                 raise CsrfChallengeError(
@@ -344,13 +524,19 @@ class _BaseRobloxClient:
 
             if resp.status == 429:
                 if attempt < self.max_retries:
-                    default_delay = self.backoff_base_sec * (2**attempt)
                     retry_after = _get_header_ci(resp.headers, "retry-after")
-                    delay = _parse_retry_after(
+                    explicit_delay = _parse_explicit_retry_after(
                         retry_after,
-                        default_delay=default_delay,
                         max_delay=self.max_retry_after_sec,
                     )
+                    if explicit_delay is not None:
+                        delay = explicit_delay
+                    else:
+                        default_delay = min(
+                            self.backoff_base_sec * (2 ** min(attempt, 30)),
+                            self.max_retry_after_sec,
+                        )
+                        delay = _apply_retry_jitter(default_delay, self.max_retry_after_sec)
                     if delay > 0:
                         self._sleep(delay)
                     attempt += 1
@@ -363,7 +549,20 @@ class _BaseRobloxClient:
                 )
 
             if 500 <= resp.status < 600 and attempt < self.max_retries:
-                delay = min(self.backoff_base_sec * (2**attempt), self.max_retry_after_sec)
+                explicit_503: float | None = None
+                if resp.status == 503:
+                    explicit_503 = _parse_explicit_retry_after(
+                        _get_header_ci(resp.headers, "retry-after"),
+                        max_delay=self.max_retry_after_sec,
+                    )
+                if explicit_503 is not None:
+                    delay = explicit_503
+                else:
+                    raw_delay = min(
+                        self.backoff_base_sec * (2 ** min(attempt, 30)),
+                        self.max_retry_after_sec,
+                    )
+                    delay = _apply_retry_jitter(raw_delay, self.max_retry_after_sec)
                 if delay > 0:
                     self._sleep(delay)
                 attempt += 1
@@ -378,19 +577,30 @@ class _BaseRobloxClient:
 
 
 class _CsrfTokenCache:
-    """Thread-safe container for the latest X-CSRF-TOKEN."""
+    """Thread-safe bounded LRU cache for X-CSRF-TOKEN values keyed by cookie hash."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_entries: int = _DEFAULT_CSRF_CACHE_MAX_ENTRIES) -> None:
         self._lock = threading.Lock()
-        self._token: str | None = None
+        self._max_entries = max(1, int(max_entries))
+        self._tokens: OrderedDict[str, str] = OrderedDict()
 
-    def get(self) -> str | None:
+    def get(self, key: str = "") -> str | None:
         with self._lock:
-            return self._token
+            token = self._tokens.get(key)
+            if token is not None:
+                self._tokens.move_to_end(key)
+            return token
 
-    def set(self, token: str) -> None:
+    def set(self, token: str, key: str = "") -> None:
         with self._lock:
-            self._token = token
+            self._tokens[key] = token
+            self._tokens.move_to_end(key)
+            while len(self._tokens) > self._max_entries:
+                self._tokens.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._tokens)
 
 
 class AuthClient(_BaseRobloxClient):
@@ -403,6 +613,7 @@ class AuthClient(_BaseRobloxClient):
         timeout: float = 10.0,
         max_retries: int = 2,
         backoff_base_sec: float = 0.5,
+        max_retry_after_sec: float = 60.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
@@ -410,6 +621,7 @@ class AuthClient(_BaseRobloxClient):
             timeout=timeout,
             max_retries=max_retries,
             backoff_base_sec=backoff_base_sec,
+            max_retry_after_sec=max_retry_after_sec,
             sleep_fn=sleep_fn,
         )
 
@@ -473,6 +685,7 @@ class PresenceClient(_BaseRobloxClient):
         timeout: float = 10.0,
         max_retries: int = 2,
         backoff_base_sec: float = 0.5,
+        max_retry_after_sec: float = 60.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
@@ -480,6 +693,7 @@ class PresenceClient(_BaseRobloxClient):
             timeout=timeout,
             max_retries=max_retries,
             backoff_base_sec=backoff_base_sec,
+            max_retry_after_sec=max_retry_after_sec,
             sleep_fn=sleep_fn,
         )
 
@@ -718,22 +932,22 @@ class GamesClient(_BaseRobloxClient):
             return None
 
         if prefer_low_population:
-            candidates.sort(
+            return min(
+                candidates,
                 key=lambda s: (
                     s.playing,
                     s.ping if s.ping is not None else 999999,
-                    -(s.fps if s.fps is not None else 0.0),
-                )
+                    -(s.fps if s.fps is not None and math.isfinite(s.fps) else 0.0),
+                ),
             )
-        else:
-            candidates.sort(
-                key=lambda s: (
-                    -s.playing,
-                    s.ping if s.ping is not None else 999999,
-                    -(s.fps if s.fps is not None else 0.0),
-                )
-            )
-        return candidates[0]
+        return min(
+            candidates,
+            key=lambda s: (
+                -s.playing,
+                s.ping if s.ping is not None else 999999,
+                -(s.fps if s.fps is not None and math.isfinite(s.fps) else 0.0),
+            ),
+        )
 
 
 class ShareLinkResolver(_BaseRobloxClient):
@@ -746,6 +960,7 @@ class ShareLinkResolver(_BaseRobloxClient):
         timeout: float = 10.0,
         max_retries: int = 2,
         backoff_base_sec: float = 0.5,
+        max_retry_after_sec: float = 60.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
@@ -753,9 +968,10 @@ class ShareLinkResolver(_BaseRobloxClient):
             timeout=timeout,
             max_retries=max_retries,
             backoff_base_sec=backoff_base_sec,
+            max_retry_after_sec=max_retry_after_sec,
             sleep_fn=sleep_fn,
         )
-        self._csrf_cache = _CsrfTokenCache()
+        self._csrf_cache = _CsrfTokenCache(max_entries=_DEFAULT_CSRF_CACHE_MAX_ENTRIES)
 
     def resolve_share_link(
         self,
@@ -770,8 +986,33 @@ class ShareLinkResolver(_BaseRobloxClient):
         cleaned_id = link_id.strip()
         if not cleaned_id:
             raise ValueError("link_id must not be empty")
-        cleaned_type = link_type.strip() or "Server"
+        raw_type = link_type.strip()
+        cleaned_type = raw_type or "Server"
+
+        lower_id = cleaned_id.lower()
+        if "://" in cleaned_id or lower_id.startswith(("www.roblox.com/", "roblox.com/", "web.roblox.com/", "m.roblox.com/")):
+            url_to_parse = cleaned_id if "://" in cleaned_id else f"https://{cleaned_id}"
+            try:
+                parsed_url = urllib.parse.urlparse(url_to_parse)
+            except ValueError as exc:
+                raise ValueError(f"Invalid Roblox share link URL: {exc}") from exc
+            qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=False)
+            extracted_code = ""
+            for q_key, q_vals in qs.items():
+                if q_key.lower() == "code" and q_vals and q_vals[0].strip():
+                    extracted_code = q_vals[0].strip()
+                    break
+            if not extracted_code:
+                raise ValueError("Share link URL is missing required 'code' parameter")
+            cleaned_id = extracted_code
+            if not raw_type or raw_type == "Server":
+                for q_key, q_vals in qs.items():
+                    if q_key.lower() == "type" and q_vals and q_vals[0].strip():
+                        cleaned_type = q_vals[0].strip()
+                        break
+
         cookie_header = _normalize_cookie_header(cookie)
+        csrf_key = hashlib.sha256(cookie_header.encode("utf-8")).hexdigest()
 
         payload = self._request_json(
             "POST",
@@ -780,6 +1021,7 @@ class ShareLinkResolver(_BaseRobloxClient):
             json_body={"linkId": cleaned_id, "linkType": cleaned_type},
             retry_403_csrf=True,
             csrf_holder=self._csrf_cache,
+            csrf_key=csrf_key,
         )
         if not isinstance(payload, dict):
             raise RobloxApiError(
@@ -795,14 +1037,12 @@ class ShareLinkResolver(_BaseRobloxClient):
                 invite_data = nested
                 break
 
-        place_id = _parse_optional_int(
-            invite_data.get("placeId") if "placeId" in invite_data else payload.get("placeId")
-        )
-        universe_id = _parse_optional_int(
-            invite_data.get("universeId")
-            if "universeId" in invite_data
-            else payload.get("universeId")
-        )
+        place_id = _parse_optional_int(invite_data.get("placeId"))
+        if place_id is None:
+            place_id = _parse_optional_int(payload.get("placeId"))
+        universe_id = _parse_optional_int(invite_data.get("universeId"))
+        if universe_id is None:
+            universe_id = _parse_optional_int(payload.get("universeId"))
         access_code = _parse_optional_str(
             invite_data.get("privateServerAccessCode")
             or invite_data.get("accessCode")

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import gzip
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import html
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -32,6 +34,11 @@ from .screen_detector import analyze_roblox_screen
 LOGGER = logging.getLogger(__name__)
 
 MAX_REQUEST_BODY_BYTES = 1_048_576
+_GZIP_MIN_BYTES = 1024
+_DEFAULT_REQUEST_TIMEOUT_SEC = 15.0
+_HTML_CACHE_MAX_ENTRIES = 8
+_MAX_ANALYSIS_HEADER_BYTES = 4096
+_SCREENCAP_WAIT_TIMEOUT_SEC = 35.0
 VALID_CONTROL_ACTIONS = frozenset({"pause", "resume", "rejoin_now", "restore_display"})
 VALID_DASHBOARD_ACTIONS = frozenset({"scan_packages", "check_cookies", "deploy_bridge"})
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,31}$")
@@ -42,6 +49,40 @@ _ACTION_ALIASES = {
     "rejoin": "rejoin_now",
     "restore_display": "restore_display",
 }
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token!r}")
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Infinity) with None for RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
+def _dumps_strict_json(payload: Any, *, ensure_ascii: bool = False) -> str:
+    try:
+        return json.dumps(
+            payload,
+            ensure_ascii=ensure_ascii,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except ValueError:
+        return json.dumps(
+            _sanitize_json_value(payload),
+            ensure_ascii=ensure_ascii,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
 
 
 def _mask_cookie_ref(value: Optional[str]) -> Optional[str]:
@@ -103,7 +144,8 @@ def _mask_webhook_url(url: Optional[str]) -> Optional[str]:
         else:
             masked_path = ""
     masked_query = "***" if parts.query else ""
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, masked_path, masked_query, ""))
+    netloc = parts.netloc.rsplit("@", 1)[1] if "@" in parts.netloc else parts.netloc
+    return urllib.parse.urlunsplit((parts.scheme, netloc, masked_path, masked_query, ""))
 
 
 def _sanitize_config_block(block: dict[str, Any]) -> None:
@@ -136,7 +178,7 @@ def sanitize_config_for_api(raw_config: Any) -> dict[str, Any]:
         raise TypeError(
             f"config_provider must return a mapping or config object, got {type(raw_config).__name__}"
         )
-    cloned: dict[str, Any] = json.loads(json.dumps(dict(serialized), ensure_ascii=False))
+    cloned: dict[str, Any] = serialized if isinstance(serialized, dict) else dict(serialized)
     _sanitize_config_block(cloned)
     nested = cloned.get("config")
     if isinstance(nested, dict):
@@ -154,6 +196,24 @@ class ControlCommand:
     package_name: Optional[str] = None
     requested_at: float = 0.0
     params: dict[str, Any] = field(default_factory=dict)
+
+
+class _ScreencapFlight:
+    """Per-flight single-flight result cell shared only with active waiters."""
+
+    __slots__ = ("provider", "done", "result")
+
+    def __init__(self, provider: Any) -> None:
+        self.provider = provider
+        self.done = False
+        self.result: Optional[
+            tuple[
+                Optional[bytes],
+                Optional[tuple[int, str]],
+                Optional[dict[str, Any]],
+                Optional[str],
+            ]
+        ] = None
 
 
 class DashboardState:
@@ -175,6 +235,7 @@ class DashboardState:
         account_delete_handler: Optional[Callable[[str], Mapping[str, Any]]] = None,
         action_handler: Optional[Callable[[str, Mapping[str, Any]], Mapping[str, Any]]] = None,
         started_at: Optional[float] = None,
+        screencap_cache_ttl_sec: float = 0.0,
     ) -> None:
         self.heartbeat_store = heartbeat_store or HeartbeatStore(accounts)
         if accounts and heartbeat_store is not None:
@@ -192,6 +253,21 @@ class DashboardState:
         self.account_delete_handler = account_delete_handler
         self.action_handler = action_handler
         self.started_at = time.monotonic() if started_at is None else float(started_at)
+        raw_ttl = float(screencap_cache_ttl_sec)
+        self.screencap_cache_ttl_sec = raw_ttl if math.isfinite(raw_ttl) and raw_ttl > 0.0 else 0.0
+
+        self._screencap_lock = threading.Lock()
+        self._screencap_cond = threading.Condition(self._screencap_lock)
+        self._screencap_flight: Optional[_ScreencapFlight] = None
+        self._screencap_cache: Optional[
+            tuple[
+                float,
+                Any,
+                bytes,
+                Optional[dict[str, Any]],
+                Optional[str],
+            ]
+        ] = None
 
         self._account_statuses: dict[str, AccountRuntimeStatus] = {}
         self._control_queue: deque[ControlCommand] = deque(maxlen=256)
@@ -217,6 +293,124 @@ class DashboardState:
     def set_tool_name(self, name: str) -> None:
         with self._lock:
             self.tool_name = str(name)
+
+    def _effective_screencap_ttl(self) -> float:
+        raw_ttl = self.screencap_cache_ttl_sec
+        if not raw_ttl or isinstance(raw_ttl, bool):
+            return 0.0
+        try:
+            ttl = float(raw_ttl)
+        except (TypeError, ValueError):
+            return 0.0
+        return ttl if math.isfinite(ttl) and ttl > 0.0 else 0.0
+
+    def _capture_screencap_and_analysis(
+        self,
+    ) -> tuple[
+        Optional[bytes],
+        Optional[tuple[int, str]],
+        Optional[dict[str, Any]],
+        Optional[str],
+    ]:
+        """Single-flight screencap capture + PNG analysis with optional TTL cache."""
+        provider = self.screencap_provider
+        if provider is None:
+            return None, (HTTPStatus.NOT_FOUND, "Screencap provider is not configured"), None, None
+
+        with self._screencap_cond:
+            while True:
+                ttl = self._effective_screencap_ttl()
+                if ttl > 0.0:
+                    if self._screencap_cache is not None:
+                        c_ts, c_prov, c_bytes, c_analysis, c_an_err = self._screencap_cache
+                        if c_prov is provider and (time.monotonic() - c_ts) < ttl:
+                            return c_bytes, None, c_analysis, c_an_err
+                elif self._screencap_cache is not None:
+                    self._screencap_cache = None
+
+                active = self._screencap_flight
+                if active is not None and active.provider is provider:
+                    deadline = time.monotonic() + _SCREENCAP_WAIT_TIMEOUT_SEC
+                    while not active.done:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            return (
+                                None,
+                                (HTTPStatus.GATEWAY_TIMEOUT, "Timed out waiting for in-flight screencap"),
+                                None,
+                                None,
+                            )
+                        self._screencap_cond.wait(timeout=remaining)
+                    if active.result is not None and self.screencap_provider is provider:
+                        return active.result
+                    current_provider = self.screencap_provider
+                    if current_provider is None:
+                        return None, (HTTPStatus.NOT_FOUND, "Screencap provider is not configured"), None, None
+                    provider = current_provider
+                    continue
+
+                flight = _ScreencapFlight(provider)
+                self._screencap_flight = flight
+                break
+
+        png_bytes: Optional[bytes] = None
+        capture_err: Optional[tuple[int, str]] = (HTTPStatus.NOT_FOUND, "Screencap unavailable")
+        analysis_dict: Optional[dict[str, Any]] = None
+        analysis_err: Optional[str] = None
+        try:
+            try:
+                raw = provider()
+            except Exception as exc:
+                capture_err = (HTTPStatus.NOT_FOUND, f"Screencap unavailable: {exc}")
+            else:
+                if not raw or not isinstance(raw, (bytes, bytearray, memoryview)):
+                    capture_err = (HTTPStatus.NOT_FOUND, "Screencap unavailable")
+                else:
+                    data = bytes(raw)
+                    if not data:
+                        capture_err = (HTTPStatus.NOT_FOUND, "Screencap unavailable (empty frame)")
+                    else:
+                        png_bytes = data
+                        capture_err = None
+                        try:
+                            analysis = analyze_roblox_screen(png_bytes)
+                            serialized = to_serializable(analysis)
+                            if isinstance(serialized, dict):
+                                analysis_dict = serialized
+                            else:
+                                analysis_err = "Invalid screen analysis result"
+                        except Exception as exc:
+                            analysis_err = str(exc) or type(exc).__name__
+        finally:
+            result = (png_bytes, capture_err, analysis_dict, analysis_err)
+            with self._screencap_cond:
+                flight.result = result
+                flight.done = True
+                if (
+                    png_bytes is not None
+                    and capture_err is None
+                    and (analysis_dict is not None or analysis_err is not None)
+                    and self.screencap_provider is provider
+                    and self._effective_screencap_ttl() > 0.0
+                ):
+                    self._screencap_cache = (
+                        time.monotonic(),
+                        provider,
+                        png_bytes,
+                        analysis_dict,
+                        analysis_err,
+                    )
+                elif self._effective_screencap_ttl() <= 0.0 or self.screencap_provider is provider:
+                    self._screencap_cache = None
+                if self._screencap_flight is flight:
+                    self._screencap_flight = None
+                self._screencap_cond.notify_all()
+        return result
+
+    def _capture_screencap_bytes(self) -> tuple[Optional[bytes], Optional[tuple[int, str]]]:
+        """Single-flight screencap capture returning ``(png_bytes, error_tuple)``."""
+        png_bytes, err, _analysis, _an_err = self._capture_screencap_and_analysis()
+        return png_bytes, err
 
     def update_account_status(self, status: AccountRuntimeStatus) -> None:
         with self._lock:
@@ -295,9 +489,19 @@ class DashboardState:
 
     def record_http_heartbeat(self, data: Mapping[str, Any], *, now: Optional[float] = None) -> tuple[str, HeartbeatPayload]:
         now_ts = time.time() if now is None else float(now)
-        payload = HeartbeatPayload.from_dict(data, source="http", received_at=now_ts)
-        if "timestamp" not in data and "ts" not in data:
+        if not math.isfinite(now_ts):
+            now_ts = time.time()
+        clean_data = _sanitize_json_value(dict(data))
+        payload = HeartbeatPayload.from_dict(clean_data, source="http", received_at=now_ts)
+        if (
+            clean_data.get("timestamp") is None
+            and clean_data.get("ts") is None
+        ) or not math.isfinite(payload.timestamp):
             payload.timestamp = now_ts
+        if not math.isfinite(payload.received_at):
+            payload.received_at = now_ts
+        if payload.fps is not None and not math.isfinite(payload.fps):
+            payload.fps = None
 
         key = self.heartbeat_store.record_heartbeat(payload)
         with self._lock:
@@ -314,31 +518,41 @@ class DashboardState:
                 )
                 self._account_statuses[key] = st
             if st is not None:
-                st.last_heartbeat_ts = payload.timestamp if payload.timestamp > 0 else now_ts
+                st.last_heartbeat_ts = (
+                    payload.timestamp
+                    if math.isfinite(payload.timestamp) and payload.timestamp > 0
+                    else now_ts
+                )
                 st.heartbeat_age_sec = max(0.0, now_ts - st.last_heartbeat_ts)
                 if payload.place_id is not None:
                     st.place_id = payload.place_id
                 if payload.job_id is not None:
                     st.job_id = payload.job_id
-                if payload.fps is not None:
+                if payload.fps is not None and math.isfinite(payload.fps):
                     st.fps = payload.fps
                 if payload.error_code is not None:
                     st.last_error_code = payload.error_code
                 if payload.error_message:
                     st.last_error_message = payload.error_message
-                if not st.paused and not st.halted and st.state in ("initializing", "monitoring", "unknown"):
+                if (
+                    not st.paused
+                    and not st.halted
+                    and st.state in ("initializing", "monitoring", "unknown", "launching", "awaiting_hb")
+                ):
                     st.state = "running"
                 st.updated_at = now_ts
         return key, payload
 
     def record_http_event(self, data: Mapping[str, Any], *, now: Optional[float] = None) -> tuple[str, DetectionEvent]:
         now_ts = time.time() if now is None else float(now)
+        if not math.isfinite(now_ts):
+            now_ts = time.time()
         raw_code = data.get("errorCode") if "errorCode" in data else data.get("error_code")
         error_code: Optional[int] = None
         if raw_code is not None and not isinstance(raw_code, bool):
             try:
                 error_code = int(raw_code)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 error_code = None
 
         raw_msg = data.get("message")
@@ -365,7 +579,7 @@ class DashboardState:
         if raw_ts is not None and not isinstance(raw_ts, bool):
             try:
                 parsed_ts = float(raw_ts)
-                if parsed_ts > 0:
+                if math.isfinite(parsed_ts) and parsed_ts > 0:
                     event_ts = parsed_ts
             except (TypeError, ValueError):
                 pass
@@ -373,7 +587,9 @@ class DashboardState:
         details: dict[str, Any] = {}
         for k in ("username", "userId", "user_id", "placeId", "place_id", "jobId", "job_id", "teleportResult"):
             if k in data and data[k] is not None:
-                details[k] = data[k]
+                clean_val = _sanitize_json_value(data[k])
+                if clean_val is not None:
+                    details[k] = clean_val
 
         event = DetectionEvent(
             kind=kind,
@@ -419,7 +635,7 @@ class DashboardState:
         if len(parts) != 2 or parts[0].lower() != "bearer":
             return False
         supplied = parts[1].strip()
-        return hmac.compare_digest(supplied, expected)
+        return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
     def build_status_snapshot(self, *, now: Optional[float] = None) -> dict[str, Any]:
         """Build the live JSON payload returned by GET /api/status."""
@@ -445,19 +661,25 @@ class DashboardState:
                     st.account_id,
                     package_name=st.package_name,
                 )
-                if hb is not None and hb.timestamp > 0:
+                if hb is not None and math.isfinite(hb.timestamp) and hb.timestamp > 0:
                     entry["last_heartbeat_ts"] = hb.timestamp
                     entry["heartbeat_age_sec"] = round(max(0.0, now_ts - hb.timestamp), 2)
-                    if hb.fps is not None:
+                    if hb.fps is not None and math.isfinite(hb.fps):
                         entry["fps"] = hb.fps
                     if hb.place_id is not None:
                         entry["place_id"] = hb.place_id
                     if hb.job_id is not None:
                         entry["job_id"] = hb.job_id
                 elif entry.get("last_heartbeat_ts"):
-                    entry["heartbeat_age_sec"] = round(
-                        max(0.0, now_ts - float(entry["last_heartbeat_ts"])), 2
-                    )
+                    try:
+                        last_hb_val = float(entry["last_heartbeat_ts"])
+                    except (TypeError, ValueError):
+                        last_hb_val = float("nan")
+                    if math.isfinite(last_hb_val):
+                        entry["heartbeat_age_sec"] = round(max(0.0, now_ts - last_hb_val), 2)
+                    else:
+                        entry["last_heartbeat_ts"] = None
+                        entry["heartbeat_age_sec"] = None
                 accounts_out.append(entry)
 
             summary = {
@@ -973,11 +1195,15 @@ tokenInput.addEventListener("change", () => {
   sessionStorage.setItem("potato_auth_token", tokenInput.value.trim());
 });
 
-let configAccountsById = {};
+let configAccountsById = Object.create(null);
+let configLoaded = false;
 let editingAccountId = null;
 let editingHasMaskedCookie = false;
+let editingHasFullConfig = false;
 let lastScreenUrl = null;
 let autoCaptureTimer = null;
+let screenCaptureInFlight = false;
+let statusRefreshInFlight = false;
 
 function buildAuthHeaders(extra) {
   const headers = Object.assign({}, extra || {});
@@ -1035,7 +1261,7 @@ function badgeClass(acc) {
 
 function isMaskedSecret(val) {
   if (!val) return false;
-  return val === "<redacted>" || val === "***" || (val.indexOf("...") !== -1 && val.indexOf("(len=") !== -1);
+  return val === "<redacted>" || val.startsWith("<redacted ") || val === "***" || (val.indexOf("...") !== -1 && val.indexOf("(len=") !== -1);
 }
 
 async function sendControl(action, accountId) {
@@ -1090,6 +1316,8 @@ async function runQuickAction(action) {
 }
 
 async function captureScreen() {
+  if (document.hidden || screenCaptureInFlight) return;
+  screenCaptureInFlight = true;
   const panel = document.getElementById("screenPreviewPanel");
   const img = document.getElementById("screenPreviewImg");
   const placeholder = document.getElementById("screenPlaceholder");
@@ -1101,7 +1329,7 @@ async function captureScreen() {
 
   try {
     const ts = Date.now();
-    const res = await fetch("/api/screencap?t=" + ts, { cache: "no-store" });
+    const res = await fetch("/api/screencap?t=" + ts, { cache: "no-store", headers: buildAuthHeaders() });
     if (!res.ok) {
       let errMsg = "HTTP " + res.status;
       try {
@@ -1126,14 +1354,35 @@ async function captureScreen() {
 
     const modalHdr = res.headers.get("X-Potato-Modal-Detected");
     const blackHdr = res.headers.get("X-Potato-Black");
+    const analysisHdr = res.headers.get("X-Potato-Screen-Analysis");
     let badgeText = "OK";
     let badgeCls = "b-ok";
     let metaText = "Size: " + blob.size + " bytes";
+    let aData = null;
+
+    if (analysisHdr) {
+      try {
+        aData = JSON.parse(analysisHdr);
+      } catch (_) {
+        aData = null;
+      }
+    }
 
     try {
-      const aRes = await fetch("/api/screencap/analyze?t=" + ts, { cache: "no-store" });
-      if (aRes.ok) {
-        const aData = await aRes.json();
+      let analyzeError = null;
+      if (!aData) {
+        const aRes = await fetch("/api/screencap/analyze?t=" + ts, { cache: "no-store", headers: buildAuthHeaders() });
+        if (aRes.ok) {
+          aData = await aRes.json();
+        } else {
+          analyzeError = "HTTP " + aRes.status;
+          try {
+            const errBody = await aRes.json();
+            if (errBody && errBody.error) analyzeError = String(errBody.error);
+          } catch (_) {}
+        }
+      }
+      if (aData) {
         const tapInfo = aData.suggested_tap_xy ? " | tap=" + JSON.stringify(aData.suggested_tap_xy) : "";
         metaText = (aData.width || "?") + "x" + (aData.height || "?") +
           " | conf=" + (aData.confidence ?? "-") +
@@ -1151,6 +1400,10 @@ async function captureScreen() {
           badgeText = "HEALTHY";
           badgeCls = "b-ok";
         }
+      } else if (analyzeError) {
+        badgeText = "INVALID IMAGE";
+        badgeCls = "b-warn";
+        metaText = "Size: " + blob.size + " bytes | " + analyzeError;
       } else if (modalHdr === "true") {
         badgeText = "DISCONNECT MODAL";
         badgeCls = "b-danger";
@@ -1169,6 +1422,8 @@ async function captureScreen() {
     placeholder.textContent = "Lỗi tải ảnh màn hình / Screencap failed: " + err;
     badge.className = "badge b-danger";
     badge.textContent = "Error";
+  } finally {
+    screenCaptureInFlight = false;
   }
 }
 
@@ -1179,13 +1434,17 @@ document.getElementById("autoCaptureToggle").addEventListener("change", (ev) => 
   }
   if (ev.target.checked) {
     captureScreen();
-    autoCaptureTimer = setInterval(captureScreen, 5000);
+    autoCaptureTimer = setInterval(() => {
+      if (document.hidden) return;
+      captureScreen();
+    }, 5000);
   }
 });
 
 function resetAccountForm() {
   editingAccountId = null;
   editingHasMaskedCookie = false;
+  editingHasFullConfig = false;
   document.getElementById("accountForm").reset();
   const idEl = document.getElementById("accId");
   idEl.readOnly = false;
@@ -1212,9 +1471,18 @@ function openAddAccountForm() {
   document.getElementById("accId").focus();
 }
 
-function openEditAccountForm(accountId, fallbackRuntime) {
-  const cfgAcc = configAccountsById[accountId] || fallbackRuntime || {};
+async function openEditAccountForm(accountId, fallbackRuntime) {
+  if (!Object.prototype.hasOwnProperty.call(configAccountsById, accountId)) {
+    await refreshConfig();
+  }
+  const hasCfg = Object.prototype.hasOwnProperty.call(configAccountsById, accountId);
+  if (!hasCfg && !configLoaded) {
+    showBanner("Chưa tải được /api/config — thử lại trước khi sửa để tránh mất cấu hình / Config not loaded yet; cannot safely edit account.", true);
+    return;
+  }
+  const cfgAcc = hasCfg ? configAccountsById[accountId] : (fallbackRuntime || {});
   editingAccountId = accountId;
+  editingHasFullConfig = hasCfg;
   const panel = document.getElementById("accountEditorPanel");
   panel.open = true;
 
@@ -1276,27 +1544,39 @@ async function submitAccountForm(ev) {
   const maxRejoins = Number(document.getElementById("accMaxRejoins").value || 12);
   const enabled = document.getElementById("accEnabled").checked;
 
+  const partialEdit = Boolean(editingAccountId && !editingHasFullConfig);
   const payload = {
     id: idVal,
     name: nameVal,
     package_name: pkgVal,
     enabled: enabled,
-    user_id: userId && Number.isFinite(userId) ? userId : null,
-    username: username,
     place_id: Number.isFinite(placeVal) ? Math.trunc(placeVal) : 0,
-    join_mode: joinMode,
     job_id: jobId,
-    private_server_code: psCode,
-    share_code: shareCode,
-    launch_data: launchData,
-    executor_workspace: workspace,
-    check_interval_sec: checkInterval,
-    heartbeat_timeout_sec: hbTimeout,
+    check_interval_sec: Number.isFinite(checkInterval) ? checkInterval : 15,
+    heartbeat_timeout_sec: Number.isFinite(hbTimeout) ? hbTimeout : 60,
     max_rejoins_per_hour: Number.isFinite(maxRejoins) ? Math.trunc(maxRejoins) : 12,
   };
+  const cleanUserId = userId && Number.isFinite(userId) ? userId : null;
+  if (!partialEdit) {
+    payload.user_id = cleanUserId;
+    payload.username = username;
+    payload.join_mode = joinMode;
+    payload.private_server_code = psCode;
+    payload.share_code = shareCode;
+    payload.launch_data = launchData;
+    payload.executor_workspace = workspace;
+  } else {
+    if (cleanUserId !== null) payload.user_id = cleanUserId;
+    if (username !== null) payload.username = username;
+    if (joinMode && joinMode !== "public") payload.join_mode = joinMode;
+    if (psCode !== null) payload.private_server_code = psCode;
+    if (shareCode !== null) payload.share_code = shareCode;
+    if (launchData !== null) payload.launch_data = launchData;
+    if (workspace !== null) payload.executor_workspace = workspace;
+  }
   if (cookieInput) {
     payload.cookie_env_or_ref = cookieInput;
-  } else if (!(editingAccountId && editingHasMaskedCookie)) {
+  } else if (!partialEdit && !(editingAccountId && editingHasMaskedCookie)) {
     payload.cookie_env_or_ref = null;
   }
 
@@ -1351,12 +1631,12 @@ function renderAccounts(accounts) {
     const fps = acc.fps !== null && acc.fps !== undefined ? Number(acc.fps).toFixed(1) : "-";
     const ram = acc.memory_pss_kb ? Math.round(acc.memory_pss_kb / 1024) + " MB" : "-";
     const cpu = acc.cpu_percent !== null && acc.cpu_percent !== undefined ? Number(acc.cpu_percent).toFixed(1) + "%" : "-";
-    const errHtml = (acc.last_error_code !== null && acc.last_error_code !== undefined) || acc.last_error_message
+    const errHtml = (acc.last_error_code !== null && acc.last_error_code !== undefined) || acc.last_error_message || acc.halt_reason
       ? '<div class="err-box"><b>Lỗi gần nhất / Last Error:</b> ' +
         (acc.last_error_code !== null && acc.last_error_code !== undefined ? '[Code ' + esc(acc.last_error_code) + '] ' : '') +
         esc(acc.last_error_message || acc.halt_reason || '') + '</div>'
       : '';
-    const toggleBtn = acc.paused
+    const toggleBtn = (acc.paused || acc.halted)
       ? '<button class="ok" data-action="resume" data-account="' + esc(acc.account_id) + '">Tiếp tục / Resume</button>'
       : '<button class="warn" data-action="pause" data-account="' + esc(acc.account_id) + '">Tạm dừng / Pause</button>';
 
@@ -1387,7 +1667,7 @@ function renderAccounts(accounts) {
   }).join("");
 }
 
-let lastRuntimeAccounts = {};
+let lastRuntimeAccounts = Object.create(null);
 
 document.getElementById("cards").addEventListener("click", (ev) => {
   const actBtn = ev.target.closest("button[data-action]");
@@ -1427,43 +1707,54 @@ function renderEvents(events) {
 async function refreshConfig() {
   const badge = document.getElementById("configStatusBadge");
   try {
-    const res = await fetch("/api/config", { cache: "no-store" });
+    const res = await fetch("/api/config", { cache: "no-store", headers: buildAuthHeaders() });
     if (!res.ok) {
+      configLoaded = false;
       badge.className = "badge b-muted";
       badge.textContent = "Standalone";
       return;
     }
     const cfg = await res.json();
     const list = Array.isArray(cfg.accounts) ? cfg.accounts : [];
-    const nextMap = {};
+    const nextMap = Object.create(null);
     for (const acc of list) {
       if (acc && acc.id) nextMap[acc.id] = acc;
     }
     configAccountsById = nextMap;
+    configLoaded = true;
     badge.className = "badge b-ok";
     badge.textContent = list.length + " configured";
   } catch (_) {
+    configLoaded = false;
     badge.className = "badge b-muted";
     badge.textContent = "Offline";
   }
 }
 
 async function refreshStatus() {
+  if (statusRefreshInFlight) return;
+  statusRefreshInFlight = true;
   try {
-    const res = await fetch("/api/status", { cache: "no-store" });
+    const res = await fetch("/api/status", { cache: "no-store", headers: buildAuthHeaders() });
+    if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     document.getElementById("statUptime").textContent = fmtDuration(data.uptime_sec);
     document.getElementById("statBackend").textContent = data.backend_mode || "-";
     const summary = data.summary || {};
-    const accList = data.accounts || [];
-    const rtMap = {};
+    const accList = Array.isArray(data.accounts) ? data.accounts : [];
+    const rtMap = Object.create(null);
+    let uniqueErrOrHalted = 0;
     for (const acc of accList) {
       if (acc && acc.account_id) rtMap[acc.account_id] = acc;
+      if (acc && (acc.halted || acc.state === "halted" || acc.state === "error" || (acc.last_error_code !== null && acc.last_error_code !== undefined))) {
+        uniqueErrOrHalted += 1;
+      }
     }
     lastRuntimeAccounts = rtMap;
     document.getElementById("statAccounts").textContent = String(summary.total_accounts ?? accList.length);
     document.getElementById("statHealthy").textContent = String(summary.healthy ?? 0);
-    document.getElementById("statErrors").textContent = String((summary.errors ?? 0) + (summary.halted ?? 0));
+    const errCount = accList.length > 0 ? uniqueErrOrHalted : Math.max(summary.errors ?? 0, summary.halted ?? 0);
+    document.getElementById("statErrors").textContent = String(errCount);
     document.getElementById("statSync").textContent = fmtTime(data.timestamp);
     document.getElementById("autoStatus").textContent = "Tự động cập nhật mỗi 2s / Auto-refresh 2s";
     tokenInput.placeholder = data.auth_required ? "Bearer Token (bắt buộc / required)" : "Bearer Token (tùy chọn / optional)";
@@ -1471,6 +1762,8 @@ async function refreshStatus() {
     renderEvents(data.events || []);
   } catch (err) {
     document.getElementById("autoStatus").textContent = "Mất kết nối / Disconnected";
+  } finally {
+    statusRefreshInFlight = false;
   }
 }
 
@@ -1479,11 +1772,59 @@ async function refreshAll() {
 }
 
 refreshAll();
-setInterval(refreshStatus, 2000);
+setInterval(() => {
+  if (document.hidden) return;
+  refreshStatus();
+}, 2000);
 </script>
 </body>
 </html>
 """
+
+
+_HTML_CACHE_LOCK = threading.Lock()
+_HTML_CACHE: dict[str, tuple[bytes, bytes]] = {}
+
+
+def _get_cached_dashboard_html_bytes(tool_name: str = "Potato Rejoin") -> tuple[bytes, bytes]:
+    """Return cached ``(raw_utf8_bytes, gzip_bytes)`` for *tool_name*."""
+    key = str(tool_name)
+    with _HTML_CACHE_LOCK:
+        cached = _HTML_CACHE.get(key)
+        if cached is not None:
+            return cached
+    raw = render_dashboard_html(key).encode("utf-8")
+    gz = gzip.compress(raw, compresslevel=6)
+    with _HTML_CACHE_LOCK:
+        if len(_HTML_CACHE) >= _HTML_CACHE_MAX_ENTRIES:
+            _HTML_CACHE.clear()
+        _HTML_CACHE[key] = (raw, gz)
+    return raw, gz
+
+
+def _client_accepts_gzip(accept_encoding: Optional[str]) -> bool:
+    if not accept_encoding:
+        return False
+    for item in accept_encoding.split(","):
+        parts = [seg.strip().lower() for seg in item.split(";") if seg.strip()]
+        if not parts:
+            continue
+        coding = parts[0]
+        if coding not in ("gzip", "x-gzip"):
+            continue
+        q_val = 1.0
+        for param in parts[1:]:
+            if "=" in param:
+                p_key, p_val = param.split("=", 1)
+                if p_key.strip() == "q":
+                    try:
+                        q_val = float(p_val.strip())
+                    except ValueError:
+                        q_val = 0.0
+                    break
+        if math.isfinite(q_val) and q_val > 0.0:
+            return True
+    return False
 
 
 def render_dashboard_html(tool_name: str = "Potato Rejoin") -> str:
@@ -1496,6 +1837,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler for heartbeat ingestion, control, screencap, config editor, and dashboard."""
 
     server_version = "PotatoRejoinHTTP/1.0"
+    timeout = _DEFAULT_REQUEST_TIMEOUT_SEC
 
     @property
     def state(self) -> DashboardState:
@@ -1504,23 +1846,43 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         LOGGER.debug("HTTP %s - " + format, self.address_string(), *args)
 
-    def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    def _send_bytes_maybe_gzip(
+        self,
+        status: int,
+        content_type: str,
+        raw: bytes,
+        *,
+        precompressed_gz: Optional[bytes] = None,
+    ) -> None:
+        use_negotiation = len(raw) >= _GZIP_MIN_BYTES
+        body = raw
+        compressed = False
+        ae_headers = self.headers.get_all("Accept-Encoding") if hasattr(self.headers, "get_all") else None
+        accept_encoding = ", ".join(ae_headers) if ae_headers else self.headers.get("Accept-Encoding")
+        if use_negotiation and _client_accepts_gzip(accept_encoding):
+            body = precompressed_gz if precompressed_gz is not None else gzip.compress(raw, compresslevel=6)
+            compressed = True
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(raw)))
+        if use_negotiation:
+            self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(raw)
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        raw = _dumps_strict_json(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes_maybe_gzip(status, "application/json; charset=utf-8", raw)
 
     def _send_html(self, status: int, body: str) -> None:
         raw = body.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        self._send_bytes_maybe_gzip(status, "text/html; charset=utf-8", raw)
+
+    def _send_html_bytes(self, status: int, raw: bytes, gz: Optional[bytes] = None) -> None:
+        self._send_bytes_maybe_gzip(status, "text/html; charset=utf-8", raw, precompressed_gz=gz)
 
     def _send_png(
         self,
@@ -1548,19 +1910,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _capture_screencap_bytes(self) -> tuple[Optional[bytes], Optional[tuple[int, str]]]:
-        provider = self.state.screencap_provider
-        if provider is None:
-            return None, (HTTPStatus.NOT_FOUND, "Screencap provider is not configured")
-        try:
-            raw = provider()
-        except Exception as exc:
-            return None, (HTTPStatus.NOT_FOUND, f"Screencap unavailable: {exc}")
-        if not raw or not isinstance(raw, (bytes, bytearray, memoryview)):
-            return None, (HTTPStatus.NOT_FOUND, "Screencap unavailable")
-        data = bytes(raw)
-        if not data:
-            return None, (HTTPStatus.NOT_FOUND, "Screencap unavailable (empty frame)")
-        return data, None
+        return self.state._capture_screencap_bytes()
 
     def _read_json_body(self) -> tuple[Optional[dict[str, Any]], Optional[tuple[int, str]]]:
         raw_len = self.headers.get("Content-Length")
@@ -1578,9 +1928,11 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             return {}, None
 
         raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) < length:
+            return None, (HTTPStatus.BAD_REQUEST, "Truncated JSON body")
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             return None, (HTTPStatus.BAD_REQUEST, f"Invalid JSON body: {exc}")
         if not isinstance(parsed, dict):
             return None, (HTTPStatus.BAD_REQUEST, "JSON body must be an object")
@@ -1653,42 +2005,51 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/index.html"):
-            self._send_html(HTTPStatus.OK, render_dashboard_html(self.state.tool_name))
+            raw_html, gz_html = _get_cached_dashboard_html_bytes(self.state.tool_name)
+            self._send_html_bytes(HTTPStatus.OK, raw_html, gz=gz_html)
             return
         if path == "/api/status":
-            snapshot = self.state.build_status_snapshot()
+            try:
+                snapshot = self.state.build_status_snapshot()
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
             self._send_json(HTTPStatus.OK, snapshot)
             return
         if path == "/api/screencap":
-            png_bytes, err = self._capture_screencap_bytes()
+            png_bytes, err, analysis_dict, _an_err = self.state._capture_screencap_and_analysis()
             if err is not None:
                 self._send_json(err[0], {"ok": False, "error": err[1]})
                 return
             assert png_bytes is not None
             headers: dict[str, str] = {}
-            try:
-                analysis = analyze_roblox_screen(png_bytes)
-                headers["X-Potato-Modal-Detected"] = "true" if analysis.modal_detected else "false"
-                headers["X-Potato-Black"] = "true" if analysis.black_or_blank else "false"
-            except ValueError:
-                pass
+            if analysis_dict is not None:
+                headers["X-Potato-Modal-Detected"] = (
+                    "true" if analysis_dict.get("modal_detected") else "false"
+                )
+                headers["X-Potato-Black"] = (
+                    "true" if analysis_dict.get("black_or_blank") else "false"
+                )
+                header_payload = dict(analysis_dict)
+                header_payload["ok"] = True
+                encoded_analysis = _dumps_strict_json(header_payload, ensure_ascii=True)
+                if len(encoded_analysis) <= _MAX_ANALYSIS_HEADER_BYTES:
+                    headers["X-Potato-Screen-Analysis"] = encoded_analysis
             self._send_png(HTTPStatus.OK, png_bytes, extra_headers=headers)
             return
         if path == "/api/screencap/analyze":
-            png_bytes, err = self._capture_screencap_bytes()
+            png_bytes, err, analysis_dict, an_err = self.state._capture_screencap_and_analysis()
             if err is not None:
                 self._send_json(err[0], {"ok": False, "error": err[1]})
                 return
             assert png_bytes is not None
-            try:
-                analysis = analyze_roblox_screen(png_bytes)
-            except ValueError as exc:
+            if analysis_dict is None:
                 self._send_json(
                     HTTPStatus.UNPROCESSABLE_ENTITY,
-                    {"ok": False, "error": f"Invalid PNG frame: {exc}"},
+                    {"ok": False, "error": f"Invalid PNG frame: {an_err or 'invalid image'}"},
                 )
                 return
-            payload = to_serializable(analysis)
+            payload = dict(analysis_dict)
             payload["ok"] = True
             self._send_json(HTTPStatus.OK, payload)
             return
@@ -1702,10 +2063,10 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 raw_cfg = provider()
+                sanitized = sanitize_config_for_api(raw_cfg)
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                 return
-            sanitized = sanitize_config_for_api(raw_cfg)
             sanitized["ok"] = True
             self._send_json(HTTPStatus.OK, sanitized)
             return
@@ -1808,12 +2169,16 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
                 for k, v in body.items()
                 if k not in ("action", "command", "account_id", "accountId", "package_name", "packageName")
             }
-            cmd = self.state.enqueue_control(
-                action,
-                account_id=account_id,
-                package_name=package_name,
-                params=extra_params,
-            )
+            try:
+                cmd = self.state.enqueue_control(
+                    action,
+                    account_id=account_id,
+                    package_name=package_name,
+                    params=extra_params,
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "queued": True, "command": to_serializable(cmd)},
@@ -1859,10 +2224,15 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
                 else {"ok": True, "result": to_serializable(res)}
             )
             out.setdefault("ok", True)
+            if out.get("cookie_env_or_ref"):
+                out["cookie_env_or_ref"] = _mask_cookie_ref(str(out["cookie_env_or_ref"]))
             if isinstance(out.get("account"), dict) and out["account"].get("cookie_env_or_ref"):
                 out["account"]["cookie_env_or_ref"] = _mask_cookie_ref(
                     str(out["account"]["cookie_env_or_ref"])
                 )
+            _sanitize_config_block(out)
+            if isinstance(out.get("config"), dict):
+                _sanitize_config_block(out["config"])
             status = HTTPStatus.BAD_REQUEST if out.get("ok") is False else HTTPStatus.OK
             self._send_json(status, out)
             return
@@ -1965,8 +2335,8 @@ class PotatoDashboardServer:
         heartbeat_store: Optional[HeartbeatStore] = None,
         state: Optional[DashboardState] = None,
         accounts: Optional[Sequence[AccountProfile]] = None,
-        tool_name: str = "Potato Rejoin",
-        backend_mode: str = "auto",
+        tool_name: Optional[str] = None,
+        backend_mode: Optional[str] = None,
         status_provider: Optional[Callable[[], Mapping[str, Any]]] = None,
         on_control: Optional[Callable[[ControlCommand], None]] = None,
         screencap_provider: Optional[Callable[[], Optional[bytes]]] = None,
@@ -1974,6 +2344,7 @@ class PotatoDashboardServer:
         account_upsert_handler: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
         account_delete_handler: Optional[Callable[[str], Mapping[str, Any]]] = None,
         action_handler: Optional[Callable[[str, Mapping[str, Any]], Mapping[str, Any]]] = None,
+        screencap_cache_ttl_sec: Optional[float] = None,
     ) -> None:
         base_cfg = config or ServerConfig()
         bind_host = base_cfg.host if host is None else host
@@ -1982,6 +2353,18 @@ class PotatoDashboardServer:
 
         if state is not None:
             self.state = state
+            if auth_token is not None:
+                with self.state._lock:
+                    self.state.auth_token = auth_token.strip() if auth_token.strip() else None
+            elif config is not None and config.auth_token is not None and self.state.auth_token is None:
+                with self.state._lock:
+                    self.state.auth_token = (
+                        config.auth_token.strip() if config.auth_token.strip() else None
+                    )
+            if tool_name is not None:
+                self.state.set_tool_name(tool_name)
+            if backend_mode is not None:
+                self.state.set_backend_mode(backend_mode)
             if status_provider is not None:
                 self.state.status_provider = status_provider
             if on_control is not None:
@@ -1996,12 +2379,18 @@ class PotatoDashboardServer:
                 self.state.account_delete_handler = account_delete_handler
             if action_handler is not None:
                 self.state.action_handler = action_handler
+            if screencap_cache_ttl_sec is not None:
+                parsed_ttl = float(screencap_cache_ttl_sec)
+                self.state.screencap_cache_ttl_sec = (
+                    parsed_ttl if math.isfinite(parsed_ttl) and parsed_ttl > 0.0 else 0.0
+                )
         else:
+            parsed_ttl = 0.0 if screencap_cache_ttl_sec is None else float(screencap_cache_ttl_sec)
             self.state = DashboardState(
                 heartbeat_store=heartbeat_store,
                 accounts=accounts,
-                tool_name=tool_name,
-                backend_mode=backend_mode,
+                tool_name="Potato Rejoin" if tool_name is None else tool_name,
+                backend_mode="auto" if backend_mode is None else backend_mode,
                 auth_token=resolved_token,
                 status_provider=status_provider,
                 on_control=on_control,
@@ -2010,6 +2399,9 @@ class PotatoDashboardServer:
                 account_upsert_handler=account_upsert_handler,
                 account_delete_handler=account_delete_handler,
                 action_handler=action_handler,
+                screencap_cache_ttl_sec=(
+                    parsed_ttl if math.isfinite(parsed_ttl) and parsed_ttl > 0.0 else 0.0
+                ),
             )
 
         self._httpd = _PotatoThreadingHTTPServer(
@@ -2017,6 +2409,9 @@ class PotatoDashboardServer:
             _DashboardRequestHandler,
             self.state,
         )
+        self._lifecycle_lock = threading.Lock()
+        self._serving = False
+        self._serve_thread: Optional[threading.Thread] = None
         self._thread: Optional[threading.Thread] = None
         self._closed = False
 
@@ -2097,37 +2492,73 @@ class PotatoDashboardServer:
     ) -> None:
         self.state.action_handler = fn
 
+    def _serve_forever_tracked(self) -> None:
+        try:
+            self._httpd.serve_forever()
+        finally:
+            with self._lifecycle_lock:
+                self._serving = False
+                self._serve_thread = None
+
     def start(self, *, background: bool = True) -> None:
         """Start serving HTTP requests (in a daemon thread by default)."""
-        if self._closed:
-            raise RuntimeError("Cannot restart a closed PotatoDashboardServer")
         if not background:
-            self._httpd.serve_forever()
+            with self._lifecycle_lock:
+                if self._closed:
+                    raise RuntimeError("Cannot restart a closed PotatoDashboardServer")
+                if self._serving:
+                    return
+                self._serve_thread = threading.current_thread()
+                self._serving = True
+            self._serve_forever_tracked()
             return
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._thread = threading.Thread(
-            target=self._httpd.serve_forever,
-            name="potato-rejoin-http",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("Cannot restart a closed PotatoDashboardServer")
+            if self._serving or (self._thread is not None and self._thread.is_alive()):
+                return
+            thread = threading.Thread(
+                target=self._serve_forever_tracked,
+                name="potato-rejoin-http",
+                daemon=True,
+            )
+            self._thread = thread
+            self._serve_thread = thread
+            self._serving = True
+            try:
+                thread.start()
+            except BaseException:
+                self._serving = False
+                self._serve_thread = None
+                self._thread = None
+                raise
 
     def stop(self) -> None:
         """Shut down the HTTP server and release its listening socket cleanly."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._httpd.shutdown()
-        except Exception:
-            pass
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            serving = self._serving
+            serve_thread = self._serve_thread
+            thread = self._thread
+        current = threading.current_thread()
+        if serving and current is not serve_thread:
+            try:
+                self._httpd.shutdown()
+            except Exception:
+                pass
+        elif serving:
+            try:
+                self._httpd._BaseServer__shutdown_request = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
         try:
             self._httpd.server_close()
         except Exception:
             pass
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+        if thread is not None and thread is not current and thread.is_alive():
+            thread.join(timeout=3.0)
 
     def drain_control_commands(self) -> list[ControlCommand]:
         return self.state.drain_control_commands()
