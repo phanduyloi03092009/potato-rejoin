@@ -585,7 +585,8 @@ class TestMemoryParsingAndPackageLauncherParity(unittest.TestCase):
 
         shell_ff = build_am_start_shell("zam.deltb", uri=uri, windowing_mode=5)
         self.assertTrue(shell_ff.startswith("am start --windowingMode 5 "))
-        self.assertIn("\\&linkCode=abc", shell_ff)
+        self.assertIn('"roblox://experiences/start?placeId=2753915549&linkCode=abc"', shell_ff)
+        self.assertNotIn(r"\&linkCode=abc", shell_ff)
 
         self.assertEqual(build_am_start_args("zam.deltb", uri=uri, windowing_mode=None), args_std)
         for bad_mode in (0, 11, True, "5"):

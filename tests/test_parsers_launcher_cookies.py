@@ -303,7 +303,8 @@ class TestLauncherAndScheduler(unittest.TestCase):
         )
 
         shell_cmd = build_am_start_shell("com.roblox.client.vnggames", uri=uri)
-        self.assertIn(r"placeId=2753915549\&gameInstanceId=job-1", shell_cmd)
+        self.assertIn('"roblox://experiences/start?placeId=2753915549&gameInstanceId=job-1"', shell_cmd)
+        self.assertNotIn(r"\&", shell_cmd)
         self.assertTrue(shell_cmd.endswith("-p com.roblox.client.vnggames"))
 
         monkey_args = build_am_start_args("com.roblox.client", use_monkey=True)
