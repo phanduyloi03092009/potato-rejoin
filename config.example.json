@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "tool_name": "Potato Rejoin",
+  "backend_mode": "auto",
+  "adb_serial": null,
+  "rish_path": null,
+  "poll_interval_sec": 5.0,
+  "launch_stagger_sec": 6.0,
+  "check_foreground": true,
+  "accounts": [
+    {
+      "id": "acc-global-1",
+      "name": "Main Farm (Global)",
+      "package_name": "com.roblox.client",
+      "enabled": true,
+      "user_id": null,
+      "username": null,
+      "place_id": 2753915549,
+      "join_mode": "public",
+      "job_id": null,
+      "private_server_code": null,
+      "share_code": null,
+      "launch_data": "mode=afk",
+      "executor_workspace": "/storage/emulated/0/Delta/Workspace",
+      "cookie_env_or_ref": "env:ROBLOX_COOKIE_1",
+      "backup_cookies_file": null,
+      "check_interval_sec": 15.0,
+      "heartbeat_timeout_sec": 60.0,
+      "max_rejoins_per_hour": 12,
+      "require_heartbeat": false
+    },
+    {
+      "id": "acc-vng-2",
+      "name": "Alt Farm (VNG)",
+      "package_name": "com.roblox.client.vnggames",
+      "enabled": false,
+      "user_id": null,
+      "username": null,
+      "place_id": 2753915549,
+      "join_mode": "auto_hop",
+      "job_id": null,
+      "private_server_code": null,
+      "share_code": null,
+      "launch_data": null,
+      "executor_workspace": "/storage/emulated/0/Codex/Workspace",
+      "cookie_env_or_ref": "env:ROBLOX_COOKIE_2",
+      "backup_cookies_file": null,
+      "check_interval_sec": 15.0,
+      "heartbeat_timeout_sec": 60.0,
+      "max_rejoins_per_hour": 12,
+      "require_heartbeat": false
+    }
+  ],
+  "optimizer": {
+    "apply_on_start": false,
+    "wm_size": "540x960",
+    "wm_density": 240,
+    "disable_animations": true,
+    "trim_caches": false,
+    "wake_lock": true,
+    "fflags_allowlist_safe": {
+      "DFIntTextureQualityOverride": 1,
+      "FFlagDebugSkyGray": true,
+      "FFlagDebugGraphicsPreferOpenGL": true
+    }
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "auth_token": null
+  },
+  "webhook": {
+    "enabled": false,
+    "url": null,
+    "min_interval_sec": 60.0,
+    "mention_role_id": null
+  },
+  "discord_bot": {
+    "enabled": false,
+    "bot_token_env_or_ref": null,
+    "channel_id": null,
+    "allowed_user_ids": [],
+    "poll_interval_sec": 5.0,
+    "command_prefix": "!"
+  },
+  "startup_grace_sec": 45.0,
+  "enable_screen_check": false,
+  "screen_check_tap_reconnect": false,
+  "check_method": "hybrid",
+  "package_prefixes": [
+    "com.roblox",
+    "zam.delt"
+  ],
+  "freeform_multi_window": false,
+  "auto_rotate_cookie": true,
+  "auto_guard": false,
+  "run_duration_minutes": null
+}

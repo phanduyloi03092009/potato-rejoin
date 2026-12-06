@@ -1,0 +1,33 @@
+# Secrets, tokens, runtime cookies, and user configs (never upload to public GitHub)
+.cookies/
+*.cookie
+config.json
+configs/*.local.json
+.potato_rejoin/
+logs/
+*.log
+*.bak
+*-wal
+*-shm
+*.env
+.env*
+
+# Large Android APK installers (>100 MiB universal Termux APK exceeds GitHub limit)
+apk/*.apk
+*.apk
+
+# Python / build / IDE artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Track prebuilt standalone Termux/PC zipapp and example config
+!dist/
+!dist/potato-rejoin.pyz
+!config.example.json
