@@ -77,6 +77,10 @@ echo   -h, --help             Show this help message
 exit /b 0
 
 :args_done
+chcp 65001 >nul 2>&1
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
 where adb >nul 2>&1
 if errorlevel 1 if exist "C:\platform-tools\adb.exe" set "PATH=C:\platform-tools;%PATH%"
 where adb >nul 2>&1
@@ -129,11 +133,53 @@ if not "%SERIAL%"=="" set "RUN_SERIAL_ARG=--adb-serial "%SERIAL%""
 where potato-rejoin >nul 2>&1
 if not errorlevel 1 (
     echo [STEP] Launching potato-rejoin --backend adb...
-    potato-rejoin run --config "%CONFIG_PATH%" --backend adb %RUN_SERIAL_ARG% %EXTRA_ARGS%
-    exit /b %ERRORLEVEL%
+    potato-rejoin run --config "!CONFIG_PATH!" --backend adb !RUN_SERIAL_ARG! !EXTRA_ARGS!
+    exit /b !ERRORLEVEL!
 )
 
-echo [INFO] `potato-rejoin` script not in PATH; falling back to `python -m potato_rejoin`.
-set "PYTHONPATH=%REPO_ROOT%\src;%PYTHONPATH%"
-python -m potato_rejoin run --config "%CONFIG_PATH%" --backend adb %RUN_SERIAL_ARG% %EXTRA_ARGS%
-exit /b %ERRORLEVEL%
+call :find_python
+if errorlevel 1 exit /b 1
+
+if exist "!REPO_ROOT!\dist\potato-rejoin.pyz" (
+    echo [STEP] Launching dist\potato-rejoin.pyz --backend adb...
+    !PY_CMD! "!REPO_ROOT!\dist\potato-rejoin.pyz" run --config "!CONFIG_PATH!" --backend adb !RUN_SERIAL_ARG! !EXTRA_ARGS!
+    exit /b !ERRORLEVEL!
+)
+
+echo [INFO] `potato-rejoin` script not in PATH; falling back to `!PY_CMD! -m potato_rejoin`.
+if defined PYTHONPATH (
+    set "PYTHONPATH=!REPO_ROOT!\src;!PYTHONPATH!"
+) else (
+    set "PYTHONPATH=!REPO_ROOT!\src"
+)
+!PY_CMD! -m potato_rejoin run --config "!CONFIG_PATH!" --backend adb !RUN_SERIAL_ARG! !EXTRA_ARGS!
+exit /b !ERRORLEVEL!
+
+:find_python
+set "PY_CMD="
+where py >nul 2>&1
+if not errorlevel 1 (
+    py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        set "PY_CMD=py -3"
+        exit /b 0
+    )
+)
+where python >nul 2>&1
+if not errorlevel 1 (
+    python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        set "PY_CMD=python"
+        exit /b 0
+    )
+)
+where python3 >nul 2>&1
+if not errorlevel 1 (
+    python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        set "PY_CMD=python3"
+        exit /b 0
+    )
+)
+echo [ERROR] Python 3.10+ was not found ^(checked `py -3`, `python`, `python3`^).
+exit /b 1

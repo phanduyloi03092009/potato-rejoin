@@ -10,6 +10,12 @@ RISH_TARGET="${BIN_DIR}/rish"
 DEX_TARGET="${BIN_DIR}/rish_shizuku.dex"
 TERMUX_PKG="${RISH_APPLICATION_ID:-com.termux}"
 
+# Reject invalid package identifiers (prevents sed/.bashrc injection)
+if ! printf '%s' "$TERMUX_PKG" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'; then
+    printf '[ERROR] Invalid RISH_APPLICATION_ID package name: %s\n' "$TERMUX_PKG" >&2
+    exit 1
+fi
+
 print_instructions() {
     cat <<EOF
 === Huong dan Export & Dat file Shizuku (rish) ===
@@ -23,7 +29,7 @@ print_instructions() {
 EOF
 }
 
-if [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     print_instructions
     exit 0
 fi
@@ -33,31 +39,29 @@ SOURCE_DIR="${SOURCE_DIR%/}"
 
 find_source_pair() {
     local dir="$1"
-    if [[ -f "${dir}/rish" ]] && [[ -f "${dir}/rish_shizuku.dex" ]]; then
+    if [ -f "${dir}/rish" ] && [ -f "${dir}/rish_shizuku.dex" ]; then
         printf '%s' "$dir"
         return 0
     fi
     return 1
 }
 
-if [[ -z "$SOURCE_DIR" ]]; then
-    SEARCH_DIRS=(
-        "$BIN_DIR"
-        "$HOME"
-        "$HOME/storage/downloads"
-        "/sdcard/Download"
-        "/storage/emulated/0/Download"
-        "/sdcard"
-    )
-    for candidate in "${SEARCH_DIRS[@]}"; do
-        if [[ -d "$candidate" ]] && find_source_pair "$candidate" >/dev/null; then
+if [ -z "$SOURCE_DIR" ]; then
+    for candidate in \
+        "$BIN_DIR" \
+        "$HOME" \
+        "$HOME/storage/downloads" \
+        "/sdcard/Download" \
+        "/storage/emulated/0/Download" \
+        "/sdcard"; do
+        if [ -d "$candidate" ] && find_source_pair "$candidate" >/dev/null; then
             SOURCE_DIR="$candidate"
             break
         fi
     done
 fi
 
-if [[ -z "$SOURCE_DIR" ]] || ! find_source_pair "$SOURCE_DIR" >/dev/null; then
+if [ -z "$SOURCE_DIR" ] || ! find_source_pair "$SOURCE_DIR" >/dev/null; then
     printf '[ERROR] Khong tim thay cap file rish + rish_shizuku.dex.\n\n' >&2
     print_instructions
     exit 1
@@ -66,17 +70,42 @@ fi
 printf '[INFO] Found Shizuku files in: %s\n' "$SOURCE_DIR"
 
 # Copy into Termux executable storage (required on Android 14+ because /sdcard is noexec & dex must be read-only)
-if [[ "$SOURCE_DIR" != "$BIN_DIR" ]]; then
+COPIED_ANY=0
+if [ ! "${SOURCE_DIR}/rish" -ef "$RISH_TARGET" ]; then
+    if [ -e "$RISH_TARGET" ]; then
+        chmod 644 "$RISH_TARGET" 2>/dev/null || rm -f "$RISH_TARGET" 2>/dev/null || true
+    fi
     cp -f "${SOURCE_DIR}/rish" "$RISH_TARGET"
+    COPIED_ANY=1
+fi
+if [ ! "${SOURCE_DIR}/rish_shizuku.dex" -ef "$DEX_TARGET" ]; then
+    if [ -e "$DEX_TARGET" ]; then
+        chmod 600 "$DEX_TARGET" 2>/dev/null || rm -f "$DEX_TARGET" 2>/dev/null || true
+    fi
     cp -f "${SOURCE_DIR}/rish_shizuku.dex" "$DEX_TARGET"
+    COPIED_ANY=1
+fi
+if [ "$COPIED_ANY" -eq 1 ]; then
     printf '[STEP] Copied rish and rish_shizuku.dex into %s\n' "$BIN_DIR"
 fi
 
-# Normalize CRLF just in case and replace unconfigured PKG placeholder if present
-sed -i 's/\r$//' "$RISH_TARGET" 2>/dev/null || true
+# Normalize CRLF just in case and replace unconfigured PKG placeholder safely
+chmod 644 "$RISH_TARGET" 2>/dev/null || true
+RISH_TMP="${RISH_TARGET}.tmp.$$"
+if sed 's/\r$//' "$RISH_TARGET" > "$RISH_TMP" && [ -s "$RISH_TMP" ]; then
+    mv -f "$RISH_TMP" "$RISH_TARGET"
+else
+    rm -f "$RISH_TMP" 2>/dev/null || true
+fi
 if grep -q '"PKG"' "$RISH_TARGET" 2>/dev/null; then
-    sed -i "s/\"PKG\"/\"${TERMUX_PKG}\"/g" "$RISH_TARGET" 2>/dev/null || true
-    printf '[INFO] Replaced PKG placeholder in rish with %s\n' "$TERMUX_PKG"
+    SAFE_SED_PKG="$(printf '%s' "$TERMUX_PKG" | sed 's/[\\&|]/\\&/g')"
+    if sed "s|\"PKG\"|\"${SAFE_SED_PKG}\"|g" "$RISH_TARGET" > "$RISH_TMP" && [ -s "$RISH_TMP" ]; then
+        mv -f "$RISH_TMP" "$RISH_TARGET"
+        printf '[INFO] Replaced PKG placeholder in rish with %s\n' "$TERMUX_PKG"
+    else
+        rm -f "$RISH_TMP" 2>/dev/null || true
+        printf '[WARN] Could not replace PKG placeholder in %s\n' "$RISH_TARGET" >&2
+    fi
 fi
 
 # Android 14+ (API 34+) blocks app_process from loading writable .dex files
@@ -84,12 +113,12 @@ chmod 755 "$RISH_TARGET"
 chmod 400 "$DEX_TARGET"
 printf '[INFO] Set permissions: rish (755), rish_shizuku.dex (400 read-only for Android 14+)\n'
 
-# Persist RISH_APPLICATION_ID in ~/.bashrc for Termux shells
+# Persist RISH_APPLICATION_ID in ~/.bashrc for Termux shells (single-quoted safe literal)
 export RISH_APPLICATION_ID="$TERMUX_PKG"
-if [[ -d "$HOME" ]] && [[ -w "$HOME" ]]; then
+if [ -d "$HOME" ] && [ -w "$HOME" ]; then
     BASHRC="$HOME/.bashrc"
-    if [[ ! -f "$BASHRC" ]] || ! grep -q 'RISH_APPLICATION_ID=' "$BASHRC" 2>/dev/null; then
-        printf '\nexport RISH_APPLICATION_ID="%s"\n' "$TERMUX_PKG" >> "$BASHRC"
+    if [ ! -f "$BASHRC" ] || ! grep -q 'RISH_APPLICATION_ID=' "$BASHRC" 2>/dev/null; then
+        printf "\nexport RISH_APPLICATION_ID='%s'\n" "$TERMUX_PKG" >> "$BASHRC"
         printf '[INFO] Added RISH_APPLICATION_ID=%s to %s\n' "$TERMUX_PKG" "$BASHRC"
     fi
 fi
@@ -106,9 +135,11 @@ else
 fi
 
 printf '[TEST] Running: %s -c "pidof com.roblox.client"\n' "$RISH_TARGET"
-PID_OUTPUT="$("$RISH_TARGET" -c "pidof com.roblox.client" 2>&1 || true)"
-if [[ -n "$PID_OUTPUT" ]]; then
+PID_OUTPUT="$("$RISH_TARGET" -c "pidof com.roblox.client" 2>/dev/null | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+if [ -n "$PID_OUTPUT" ] && printf '%s' "$PID_OUTPUT" | grep -Eq '^[0-9]+([[:space:]]+[0-9]+)*$'; then
     printf '[OK]   com.roblox.client PID(s): %s\n' "$PID_OUTPUT"
+elif [ -n "$PID_OUTPUT" ]; then
+    printf '[WARN] Unexpected pidof output: %s\n' "$PID_OUTPUT" >&2
 else
     printf '[INFO] rish executed cleanly, and com.roblox.client is currently not running (empty PID).\n'
 fi

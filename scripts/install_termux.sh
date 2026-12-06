@@ -10,6 +10,7 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 WITH_TSU=0
 SKIP_STORAGE=0
 INSTALL_SHORTCUT=0
+FORCE_PKG=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -22,6 +23,9 @@ for arg in "$@"; do
         --install-shortcut|--shortcut)
             INSTALL_SHORTCUT=1
             ;;
+        --force-pkg)
+            FORCE_PKG=1
+            ;;
         -h|--help)
             cat <<'EOF'
 Usage: bash scripts/install_termux.sh [OPTIONS]
@@ -32,6 +36,7 @@ Does NOT download external scripts or pipe anything to bash.
 Options:
   --with-tsu, --root   Install 'tsu' package for Root (su) support
   --skip-storage       Skip running termux-setup-storage
+  --force-pkg          Force pkg update & install even when runtime probe passes
   --install-shortcut   Install 'prj'/'potato'/'shouko' commands ($PREFIX/bin + ~/.bashrc) and ~/.shortcuts/PotatoRejoin.sh
   -h, --help           Show this help message
 EOF
@@ -43,12 +48,33 @@ EOF
     esac
 done
 
+export TERMUX_PKG_NO_MIRROR_SELECT=1
+export DEBIAN_FRONTEND=noninteractive
+
 printf '=== Potato Rejoin - Termux Local Setup ===\n'
 
 # 1. Verify Termux environment and warn against outdated Google Play Termux builds
+RAW_PREFIX="${PREFIX:-}"
 IS_TERMUX=0
-if [[ "${PREFIX:-}" == *"com.termux"* ]] || [[ -n "${TERMUX_VERSION:-}" ]] || [[ -d "/data/data/com.termux/files/usr" ]]; then
+if [[ "$RAW_PREFIX" == *"com.termux"* ]] || [[ -n "${TERMUX_VERSION:-}" ]] || [[ -d "/data/data/com.termux/files/usr" ]]; then
     IS_TERMUX=1
+fi
+TERMUX_PREFIX=""
+if [[ "$IS_TERMUX" -eq 1 ]]; then
+    TERMUX_PREFIX="${RAW_PREFIX:-/data/data/com.termux/files/usr}"
+elif [[ -n "$RAW_PREFIX" ]]; then
+    TERMUX_PREFIX="$RAW_PREFIX"
+fi
+if [[ -n "$TERMUX_PREFIX" ]] && [[ -d "${TERMUX_PREFIX}/bin" ]]; then
+    case ":${PATH:-}:" in
+        *":${TERMUX_PREFIX}/bin:"*) ;;
+        *) export PATH="${TERMUX_PREFIX}/bin${PATH:+:${PATH}}" ;;
+    esac
+fi
+
+IS_ROOT=0
+if command -v id >/dev/null 2>&1 && [[ "$(id -u 2>/dev/null || printf '1')" == "0" ]]; then
+    IS_ROOT=1
 fi
 
 if [[ "$IS_TERMUX" -ne 1 ]]; then
@@ -67,28 +93,129 @@ else
     fi
 fi
 
-# 2. Install Python via Termux pkg (official F-Droid Termux repos only)
+# 1b. Switch broken mirror.rinarin.dev -> packages-cf.termux.dev automatically
+MIRROR_REWRITTEN=0
+if [[ "$IS_TERMUX" -eq 1 ]] && [[ -n "$TERMUX_PREFIX" ]]; then
+    SOURCES_FILE="${TERMUX_PREFIX}/etc/apt/sources.list"
+    if [[ -f "$SOURCES_FILE" ]] && grep -qi 'rinarin\.dev' "$SOURCES_FILE" 2>/dev/null; then
+        printf '[STEP] Switching sources.list away from mirror.rinarin.dev -> packages-cf.termux.dev...\n'
+        TMP_SRC="${SOURCES_FILE}.tmp.$$"
+        if sed 's|https://[^[:space:]]*rinarin\.dev[^[:space:]]*|https://packages-cf.termux.dev/apt/termux-main|g; s|http://[^[:space:]]*rinarin\.dev[^[:space:]]*|https://packages-cf.termux.dev/apt/termux-main|g' "$SOURCES_FILE" > "$TMP_SRC" && [[ -s "$TMP_SRC" ]]; then
+            mv -f "$TMP_SRC" "$SOURCES_FILE"
+            MIRROR_REWRITTEN=1
+        else
+            rm -f "$TMP_SRC" 2>/dev/null || true
+            printf '[WARN] Failed to rewrite %s; keeping original.\n' "$SOURCES_FILE" >&2
+        fi
+    fi
+
+    if [[ -d "${TERMUX_PREFIX}/etc/apt/sources.list.d" ]]; then
+        for listf in "${TERMUX_PREFIX}/etc/apt/sources.list.d"/*.list; do
+            [[ -f "$listf" ]] || continue
+            if grep -qi 'rinarin\.dev' "$listf" 2>/dev/null; then
+                printf '[STEP] Switching %s away from mirror.rinarin.dev...\n' "$listf"
+                TMP_LIST="${listf}.tmp.$$"
+                if sed 's|https://[^[:space:]]*rinarin\.dev[^[:space:]]*|https://packages-cf.termux.dev/apt/termux-main|g; s|http://[^[:space:]]*rinarin\.dev[^[:space:]]*|https://packages-cf.termux.dev/apt/termux-main|g' "$listf" > "$TMP_LIST" && [[ -s "$TMP_LIST" ]]; then
+                    mv -f "$TMP_LIST" "$listf"
+                    MIRROR_REWRITTEN=1
+                else
+                    rm -f "$TMP_LIST" 2>/dev/null || true
+                    printf '[WARN] Failed to rewrite %s; keeping original.\n' "$listf" >&2
+                fi
+            fi
+        done
+    fi
+
+    CHOSEN_MIRRORS="${TERMUX_PREFIX}/etc/termux/chosen_mirrors"
+    if [[ -L "$CHOSEN_MIRRORS" ]] || [[ -e "$CHOSEN_MIRRORS" ]]; then
+        MIRROR_TARGET="$(readlink "$CHOSEN_MIRRORS" 2>/dev/null || true)"
+        if printf '%s' "$MIRROR_TARGET" | grep -qi 'rinarin' || grep -qi 'rinarin' "$CHOSEN_MIRRORS" 2>/dev/null; then
+            printf '[STEP] Switching chosen_mirrors away from mirror.rinarin.dev...\n'
+            CF_MIRROR=""
+            if [[ -d "${TERMUX_PREFIX}/etc/termux/mirrors" ]]; then
+                CF_MIRROR="$(find "${TERMUX_PREFIX}/etc/termux/mirrors" -name '*packages-cf.termux.dev*' 2>/dev/null | head -n 1 || true)"
+            fi
+            DEFAULT_MIRROR="${TERMUX_PREFIX}/etc/termux/mirrors/default"
+            if [[ -n "$CF_MIRROR" ]] && [[ -e "$CF_MIRROR" ]]; then
+                ln -sf "$CF_MIRROR" "$CHOSEN_MIRRORS" && MIRROR_REWRITTEN=1 || true
+            elif [[ -e "$DEFAULT_MIRROR" ]]; then
+                ln -sf "$DEFAULT_MIRROR" "$CHOSEN_MIRRORS" && MIRROR_REWRITTEN=1 || true
+            else
+                TMP_CM="${CHOSEN_MIRRORS}.tmp.$$"
+                if printf 'https://packages-cf.termux.dev/apt/termux-main\n' > "$TMP_CM" && [[ -s "$TMP_CM" ]]; then
+                    rm -f "$CHOSEN_MIRRORS" 2>/dev/null || true
+                    mv -f "$TMP_CM" "$CHOSEN_MIRRORS" && MIRROR_REWRITTEN=1 || rm -f "$TMP_CM" 2>/dev/null || true
+                else
+                    rm -f "$TMP_CM" 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+fi
+
+# 2. Fast-path runtime probe, else install Python via Termux pkg (official F-Droid Termux repos only)
+PKG_UPDATED=0
+ensure_pkg_updated() {
+    if [[ "$PKG_UPDATED" -eq 0 ]]; then
+        if TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg update -y </dev/null; then
+            PKG_UPDATED=1
+        fi
+    fi
+}
+
+PYTHON_BIN=""
 if [[ "$IS_TERMUX" -eq 1 ]] && command -v pkg >/dev/null 2>&1; then
-    printf '[STEP] Updating Termux packages and installing Python...\n'
-    pkg update -y
-    pkg install -y python
-    if [[ "$WITH_TSU" -eq 1 ]]; then
-        printf '[STEP] Installing tsu for Root mode...\n'
-        pkg install -y tsu
+    if [[ "$IS_ROOT" -eq 1 ]]; then
+        printf '[WARN] Running as root (uid=0) inside Termux; skipping pkg commands to preserve %s ownership.\n' "$TERMUX_PREFIX" >&2
+    else
+        PKG_HEALTHY=0
+        if [[ "$FORCE_PKG" -eq 0 ]]; then
+            PROBE_PY=""
+            if [[ -x "${TERMUX_PREFIX}/bin/python" ]]; then
+                PROBE_PY="${TERMUX_PREFIX}/bin/python"
+            elif [[ -x "${TERMUX_PREFIX}/bin/python3" ]]; then
+                PROBE_PY="${TERMUX_PREFIX}/bin/python3"
+            elif command -v python3 >/dev/null 2>&1; then
+                PROBE_PY="$(command -v python3)"
+            elif command -v python >/dev/null 2>&1; then
+                PROBE_PY="$(command -v python)"
+            fi
+            if [[ -n "$PROBE_PY" ]] \
+                && "$PROBE_PY" -c 'import sys, ssl, sqlite3, zipfile; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+                PKG_HEALTHY=1
+                PYTHON_BIN="$PROBE_PY"
+                printf '[OK] Termux Python 3.10+ runtime healthy; skipping python pkg install (pass --force-pkg to force).\n'
+            fi
+        fi
+        if [[ "$PKG_HEALTHY" -eq 0 ]]; then
+            printf '[STEP] Updating Termux packages and installing Python...\n'
+            ensure_pkg_updated
+            TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python </dev/null
+        fi
+        if [[ "$WITH_TSU" -eq 1 ]] && { [[ "$FORCE_PKG" -eq 1 ]] || ! command -v tsu >/dev/null 2>&1; }; then
+            if [[ "$PKG_UPDATED" -eq 0 ]] && [[ "$MIRROR_REWRITTEN" -eq 1 ]]; then
+                ensure_pkg_updated
+            fi
+            printf '[STEP] Installing tsu for Root mode...\n'
+            TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" tsu </dev/null
+        fi
     fi
 else
     printf '[INFO] Skipping Termux pkg step (pkg command not found).\n'
 fi
 
 # 3. Verify Python 3.10+, pip, and setuptools (needed for --no-build-isolation)
-PYTHON_BIN=""
-if command -v python3 >/dev/null 2>&1; then
-    PYTHON_BIN="python3"
-elif command -v python >/dev/null 2>&1; then
-    PYTHON_BIN="python"
-else
-    printf '[ERROR] Python interpreter not found after setup.\n' >&2
-    exit 1
+if [[ -z "$PYTHON_BIN" ]]; then
+    if [[ -n "$TERMUX_PREFIX" ]] && [[ -x "${TERMUX_PREFIX}/bin/python" ]]; then
+        PYTHON_BIN="${TERMUX_PREFIX}/bin/python"
+    elif command -v python3 >/dev/null 2>&1; then
+        PYTHON_BIN="python3"
+    elif command -v python >/dev/null 2>&1; then
+        PYTHON_BIN="python"
+    else
+        printf '[ERROR] Python interpreter not found after setup.\n' >&2
+        exit 1
+    fi
 fi
 
 PY_OK="$("$PYTHON_BIN" -c 'import sys; print(int(sys.version_info >= (3, 10)))')"
@@ -100,21 +227,27 @@ if [[ "$PY_OK" != "1" ]]; then
 fi
 
 if ! "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
-    if [[ "$IS_TERMUX" -eq 1 ]] && command -v pkg >/dev/null 2>&1; then
+    if [[ "$IS_TERMUX" -eq 1 ]] && [[ "$IS_ROOT" -eq 0 ]] && command -v pkg >/dev/null 2>&1; then
+        if [[ "$PKG_UPDATED" -eq 0 ]] && [[ "$MIRROR_REWRITTEN" -eq 1 ]]; then
+            ensure_pkg_updated
+        fi
         printf '[STEP] Installing python-pip via Termux pkg...\n'
-        pkg install -y python-pip || true
+        TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python-pip </dev/null || true
     fi
 fi
 
 if ! "$PYTHON_BIN" -c "import setuptools" >/dev/null 2>&1; then
-    if [[ "$IS_TERMUX" -eq 1 ]] && command -v pkg >/dev/null 2>&1; then
+    if [[ "$IS_TERMUX" -eq 1 ]] && [[ "$IS_ROOT" -eq 0 ]] && command -v pkg >/dev/null 2>&1; then
+        if [[ "$PKG_UPDATED" -eq 0 ]] && [[ "$MIRROR_REWRITTEN" -eq 1 ]]; then
+            ensure_pkg_updated
+        fi
         printf '[STEP] Installing python-setuptools via Termux pkg...\n'
-        pkg install -y python-setuptools || true
+        TERMUX_PKG_NO_MIRROR_SELECT=1 DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" python-setuptools </dev/null || true
     fi
 fi
 
 # 4. Request Android shared storage access in Termux
-if [[ "$IS_TERMUX" -eq 1 ]] && [[ "$SKIP_STORAGE" -eq 0 ]] && command -v termux-setup-storage >/dev/null 2>&1; then
+if [[ "$IS_TERMUX" -eq 1 ]] && [[ "$IS_ROOT" -eq 0 ]] && [[ "$SKIP_STORAGE" -eq 0 ]] && command -v termux-setup-storage >/dev/null 2>&1; then
     if [[ ! -d "$HOME/storage/shared" ]]; then
         printf '[STEP] Running termux-setup-storage (grant Storage permission if Android prompts)...\n'
         termux-setup-storage || printf '[WARN] termux-setup-storage returned non-zero; grant storage permission in Android Settings.\n'
@@ -125,7 +258,27 @@ fi
 
 # 5. Check privilege helpers (Root su/tsu vs Non-Root Shizuku rish)
 printf '[STEP] Checking privilege backends...\n'
-if command -v su >/dev/null 2>&1 || command -v tsu >/dev/null 2>&1; then
+HAS_REAL_SU=0
+if command -v tsu >/dev/null 2>&1; then
+    HAS_REAL_SU=1
+else
+    PATH_SU="$(command -v su 2>/dev/null || true)"
+    for su_cand in \
+        "$PATH_SU" \
+        /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su \
+        /su/bin/su /vendor/bin/su /system_ext/bin/su /product/bin/su /odm/bin/su \
+        /data/adb/ksu/bin/su /data/adb/ap/bin/su /data/adb/magisk/su \
+        /data/local/bin/su /data/local/xbin/su /data/local/tmp/su \
+        /system/xbin/daemonsu /system/bin/.ext/.su /system/bin/failsafe/su; do
+        [[ -n "$su_cand" ]] && [[ -x "$su_cand" ]] || continue
+        if [[ -f "$su_cand" ]] && grep -q 'No su program found' "$su_cand" 2>/dev/null; then
+            continue
+        fi
+        HAS_REAL_SU=1
+        break
+    done
+fi
+if [[ "$HAS_REAL_SU" -eq 1 ]]; then
     printf '[INFO] Root binary (su/tsu) detected.\n'
 else
     printf '[INFO] No su/tsu detected (Non-Root device/Cloud Phone).\n'

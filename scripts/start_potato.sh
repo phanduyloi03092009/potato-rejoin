@@ -57,7 +57,11 @@ while [[ $# -gt 0 ]]; do
                 printf '[ERROR] Missing value for %s\n' "$1" >&2
                 exit 1
             fi
-            MAX_LOG_BYTES="$2"
+            if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+                printf '[ERROR] --max-log-bytes must be a non-negative integer (0 disables rotation), got: %s\n' "$2" >&2
+                exit 1
+            fi
+            MAX_LOG_BYTES="$((10#$2))"
             shift 2
             ;;
         --max-logs)
@@ -65,7 +69,11 @@ while [[ $# -gt 0 ]]; do
                 printf '[ERROR] Missing value for %s\n' "$1" >&2
                 exit 1
             fi
-            MAX_LOG_FILES="$2"
+            if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+                printf '[ERROR] --max-logs must be a non-negative integer (0 truncates in place), got: %s\n' "$2" >&2
+                exit 1
+            fi
+            MAX_LOG_FILES="$((10#$2))"
             shift 2
             ;;
         -h|--help)
@@ -105,13 +113,18 @@ log_msg() {
 }
 
 rotate_logs() {
-    if [[ ! -f "$LOG_FILE" ]]; then
+    if [[ ! -f "$LOG_FILE" ]] || [[ "$MAX_LOG_BYTES" -le 0 ]]; then
         return 0
     fi
     local size_bytes
     size_bytes="$(wc -c < "$LOG_FILE" 2>/dev/null || printf '0')"
     size_bytes="${size_bytes//[^0-9]/}"
     if [[ -z "$size_bytes" ]] || [[ "$size_bytes" -lt "$MAX_LOG_BYTES" ]]; then
+        return 0
+    fi
+
+    if [[ "$MAX_LOG_FILES" -le 0 ]]; then
+        : > "$LOG_FILE"
         return 0
     fi
 
@@ -128,16 +141,26 @@ rotate_logs() {
     : > "$LOG_FILE"
 }
 
-# Resolve CLI command (`potato-rejoin` or `python -m potato_rejoin`)
+# Resolve CLI command (`potato-rejoin`, `~/potato-rejoin.pyz`, `dist/potato-rejoin.pyz`, or `python -m potato_rejoin`)
+PY_BIN=""
+if [[ -n "${PREFIX:-}" ]] && [[ -x "${PREFIX}/bin/python" ]]; then
+    PY_BIN="${PREFIX}/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PY_BIN="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+    PY_BIN="$(command -v python)"
+fi
+
 RUN_CMD=()
 if command -v potato-rejoin >/dev/null 2>&1; then
     RUN_CMD=(potato-rejoin)
-elif command -v python3 >/dev/null 2>&1; then
+elif [[ -n "$PY_BIN" ]] && [[ -f "${HOME}/potato-rejoin.pyz" ]]; then
+    RUN_CMD=("$PY_BIN" "${HOME}/potato-rejoin.pyz")
+elif [[ -n "$PY_BIN" ]] && [[ -f "${REPO_ROOT}/dist/potato-rejoin.pyz" ]]; then
+    RUN_CMD=("$PY_BIN" "${REPO_ROOT}/dist/potato-rejoin.pyz")
+elif [[ -n "$PY_BIN" ]]; then
     export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
-    RUN_CMD=(python3 -m potato_rejoin)
-elif command -v python >/dev/null 2>&1; then
-    export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
-    RUN_CMD=(python -m potato_rejoin)
+    RUN_CMD=("$PY_BIN" -m potato_rejoin)
 else
     printf '[ERROR] Neither potato-rejoin nor python3/python found in PATH.\n' >&2
     exit 1
@@ -216,7 +239,9 @@ while [[ "$STOP_REQUESTED" -eq 0 ]]; do
 
     log_msg "[WARN] Potato Rejoin exited with code=$exit_code after ${runtime_sec}s; restarting in ${backoff}s..."
     sleep "$backoff" &
-    wait $! 2>/dev/null || true
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
 
     backoff=$((backoff * 2))
     if [[ "$backoff" -gt "$MAX_BACKOFF_SEC" ]]; then
