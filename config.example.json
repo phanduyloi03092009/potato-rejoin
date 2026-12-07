@@ -62,7 +62,12 @@
       "DFIntTextureQualityOverride": 1,
       "FFlagDebugSkyGray": true,
       "FFlagDebugGraphicsPreferOpenGL": true
-    }
+    },
+    "auto_ram_cleaner": false,
+    "ram_trim_threshold_percent": 82.0,
+    "ram_trim_interval_sec": 900.0,
+    "max_account_ram_mb": 0,
+    "lua_low_gfx": false
   },
   "server": {
     "host": "127.0.0.1",
