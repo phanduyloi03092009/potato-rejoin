@@ -580,10 +580,12 @@ local function extractErrorCode(message: string?, errorEnum: any): number?
 
     if type(message) == "string" and message ~= "" then
         local lowerMsg = string.lower(message)
-        -- UTF-8 byte escapes: "mã lỗi" (mixed/lower) and "MÃ LỖI" (upper non-ASCII letters unchanged by string.lower)
+        -- UTF-8 byte escapes: "mã lỗi", "MÃ LỖI", and mixed-case "Mã LỖI" / "MÃ lỗi" (non-ASCII unchanged by string.lower)
         local explicit = matchLastCapture(lowerMsg, "error%s*code%s*[:=]%s*(%d+)")
             or matchLastCapture(lowerMsg, "m\195\163%s*l\225\187\151i%s*[:=]%s*(%d+)")
             or matchLastCapture(lowerMsg, "m\195\131%s*l\225\187\150i%s*[:=]%s*(%d+)")
+            or matchLastCapture(lowerMsg, "m\195\163%s*l\225\187\150i%s*[:=]%s*(%d+)")
+            or matchLastCapture(lowerMsg, "m\195\131%s*l\225\187\151i%s*[:=]%s*(%d+)")
             or matchLastCapture(lowerMsg, "ma%s*loi%s*[:=]%s*(%d+)")
             or matchLastCapture(lowerMsg, "code%s*[:=]%s*(%d+)")
         local explicitCode = parsePositiveCode(explicit, 1, nil)
@@ -866,15 +868,17 @@ local maybeTriggerPromptReconnectClick: (number?, Instance?) -> () = (function()
                     or string.find(labelLower, "report", 1, true) ~= nil
                     or string.find(labelLower, "dismiss", 1, true) ~= nil
                     -- Vietnamese reject labels (lower/title + ALL-CAPS after ASCII string.lower):
-                    -- "rời khỏi", "thoát", "hủy", "đóng", "Đóng", "RỜI KHỎI", "THOÁT", "HỦY", "ĐÓNG"
+                    -- "rời khỏi", "thoát", "hủy"/"huỷ", "đóng", "Đóng", "RỜI KHỎI", "THOÁT", "HỦY"/"HUỶ", "ĐÓNG"
                     or string.find(labelLower, "r\225\187\157i kh\225\187\143i", 1, true) ~= nil
                     or string.find(labelLower, "tho\195\161t", 1, true) ~= nil
                     or string.find(labelLower, "h\225\187\167y", 1, true) ~= nil
+                    or string.find(labelLower, "hu\225\187\183", 1, true) ~= nil
                     or string.find(labelLower, "\196\145\195\179ng", 1, true) ~= nil
                     or string.find(labelLower, "\196\144\195\179ng", 1, true) ~= nil
                     or string.find(labelLower, "r\225\187\156i kh\225\187\142i", 1, true) ~= nil
                     or string.find(labelLower, "tho\195\129t", 1, true) ~= nil
                     or string.find(labelLower, "h\225\187\166y", 1, true) ~= nil
+                    or string.find(labelLower, "hu\225\187\182", 1, true) ~= nil
                     or string.find(labelLower, "\196\144\195\147ng", 1, true) ~= nil
                 then
                     return true
@@ -999,6 +1003,8 @@ local maybeTriggerPromptReconnectClick: (number?, Instance?) -> () = (function()
         return false
     end
 
+    local promptReconnectInFlight = false
+
     return function(code: number?, promptOverride: Instance?)
         if CONFIG.ENABLE_PROMPT_RECONNECT_CLICK ~= true or not running then
             return
@@ -1007,6 +1013,9 @@ local maybeTriggerPromptReconnectClick: (number?, Instance?) -> () = (function()
             return
         end
         if code == nil or not PROMPT_RECONNECT_CODES[code] then
+            return
+        end
+        if promptReconnectInFlight then
             return
         end
         local nowClock = os.clock()
@@ -1027,13 +1036,19 @@ local maybeTriggerPromptReconnectClick: (number?, Instance?) -> () = (function()
             return
         end
         local activeBtn = btn
-        disconnectState.lastPromptReconnectClock = nowClock
-        task.spawn(function()
-            if not running or activeBtn.Parent == nil or not isErrorPromptVisible(activePrompt) then
-                return
+        promptReconnectInFlight = true
+        local okSpawn = pcall(task.spawn, function()
+            if running and activeBtn.Parent ~= nil and isErrorPromptVisible(activePrompt) then
+                local okClick, fired = pcall(triggerGuiButtonActivated, activeBtn)
+                if okClick and fired == true then
+                    disconnectState.lastPromptReconnectClock = os.clock()
+                end
             end
-            pcall(triggerGuiButtonActivated, activeBtn)
+            promptReconnectInFlight = false
         end)
+        if not okSpawn then
+            promptReconnectInFlight = false
+        end
     end
 end)()
 
@@ -1814,9 +1829,20 @@ if TeleportService ~= nil then
             end
             disconnectState.teleportStartedClock = 0
             disconnectState.lastTeleportFailClock = os.clock()
+            local resultLabel = "Unknown"
+            if teleportResult ~= nil then
+                local okName, nameVal = pcall(function()
+                    return (teleportResult :: any).Name
+                end)
+                if okName and nameVal ~= nil then
+                    resultLabel = tostring(nameVal)
+                else
+                    resultLabel = tostring(teleportResult)
+                end
+            end
             local msg = if type(errorMessage) == "string" and errorMessage ~= ""
                 then errorMessage
-                else ("TeleportInitFailed: " .. tostring(teleportResult.Name))
+                else ("TeleportInitFailed: " .. resultLabel)
             local code = extractErrorCode(msg, nil)
             reportErrorEvent("TeleportService.TeleportInitFailed", code, msg, teleportResult, false)
         end))
@@ -1899,7 +1925,7 @@ disconnectState.dataModelLoaded = true
 disconnectState.loadedClock = os.clock()
 refreshIdentityCache()
 
-local VirtualUser = game:GetService("VirtualUser")
+local VirtualUser: any = tryGetService("VirtualUser")
 
 -- Apply FPS cap only when explicitly > 0 (0 = unchanged)
 if CONFIG.FPS_CAP > 0 and setFpsCapFn then
@@ -2750,12 +2776,15 @@ if CONFIG.ENABLE_ANTI_AFK then
         end)
     end
 
-    trackConnection(LocalPlayer.Idled:Connect(function()
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new())
-        end)
-    end))
+    if VirtualUser ~= nil then
+        local vu = VirtualUser
+        trackConnection(LocalPlayer.Idled:Connect(function()
+            pcall(function()
+                vu:CaptureController()
+                vu:ClickButton2(Vector2.new())
+            end)
+        end))
+    end
 end
 
 -- Track LocalPlayer.GameplayPaused for NETWORK_PAUSE warning/status without emitting false disconnect events
