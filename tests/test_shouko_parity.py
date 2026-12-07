@@ -1020,10 +1020,75 @@ class TestResponsiveTuiShortcutsAndLfParity(unittest.TestCase):
         with mock.patch.dict(os.environ, {"POTATO_TUI_WIDTH": "44"}):
             compact = potato_cli.render_tui_snapshot(snapshot, use_ansi=True)
             compact_plain = _strip_ansi(compact)
-            self.assertIn("RAM: 42.75%", compact_plain)
-            self.assertIn("+--- Status ---+", compact_plain)
+            self.assertIn("CPU: - | RAM: 42.75%", compact_plain)
+            self.assertIn("+------------+--------------+--------------+", compact_plain)
+            self.assertIn("| Package    | Username     | Status       |", compact_plain)
+            self.assertIn("Running", compact_plain)
+            self.assertIn("Rejoining", compact_plain)
             for line in compact_plain.splitlines():
                 self.assertLessEqual(len(line), 44, f"Line exceeded 44 cols: {line!r}")
+
+        # Full unmasked username + host CPU% + CheckMethod enum label at 89 cols (VIP-1).
+        snapshot_full = {
+            **snapshot,
+            "system_cpu_percent": 36.4,
+            "system_ram_percent": 29.94,
+            "check_method": "heartbeat_process",
+            "auto_rotate_cookie": False,
+            "has_custom_backup_cookies": False,
+            "check_ui_time_sec": 180,
+            "auto_guard": False,
+            "accounts": [
+                {
+                    "account_id": "acc-1",
+                    "package_name": "zam.deltb",
+                    "username": "RobloxPlayer12345678",
+                    "user_id": 1001,
+                    "state": "starting",
+                },
+                {
+                    "account_id": "acc-2",
+                    "package_name": "zam.deltc",
+                    "username": None,
+                    "user_id": 2002,
+                    "state": "running",
+                },
+                {
+                    "account_id": "acc-3",
+                    "package_name": "zam.deltd",
+                    "username": "_|WARNING:-DO-NOT-SHARE-THIS.|_secret",
+                    "user_id": 3003,
+                    "state": "error",
+                    "last_error_code": 277,
+                },
+            ],
+        }
+        with mock.patch.dict(os.environ, {"POTATO_TUI_WIDTH": "89"}):
+            vip_plain = _strip_ansi(potato_cli.render_tui_snapshot(snapshot_full, use_ansi=True))
+            self.assertIn("Check executor method", vip_plain)
+            self.assertIn("Change accounts: Disable", vip_plain)
+            self.assertIn("Change accounts custom: Disable", vip_plain)
+            self.assertIn("Check UI time: 180", vip_plain)
+            self.assertIn("Auto guard: Disable", vip_plain)
+            self.assertIn("CPU: 36.4% | RAM: 29.94%", vip_plain)
+            self.assertIn("RobloxPlayer12345678", vip_plain)
+            self.assertNotIn("******", vip_plain)
+            self.assertIn("uid:2002", vip_plain)
+            self.assertNotIn("DO-NOT-SHARE", vip_plain)
+            self.assertIn("Initializing", vip_plain)
+            self.assertIn("Error 277", vip_plain)
+            for line in vip_plain.splitlines():
+                self.assertLessEqual(len(line), 89, f"Line exceeded 89 cols: {line!r}")
+
+        from potato_rejoin.parsers import compute_host_cpu_percent, parse_host_cpu_stat
+
+        s1 = parse_host_cpu_stat("cpu  1000 0 500 2000 100 0 0 0\ncpu0 500 0 250 1000 50\n")
+        s2 = parse_host_cpu_stat("cpu  1250 0 614 2576 160 0 0 0\n")
+        self.assertIsNotNone(s1)
+        self.assertIsNotNone(s2)
+        self.assertEqual(compute_host_cpu_percent(s1, s2), 36.4)
+        self.assertIsNone(parse_host_cpu_stat("cpu0 10 20 30 40\n"))
+        self.assertIsNone(compute_host_cpu_percent(s1, s1))
 
     def test_install_termux_shortcut_creates_shouko_wrapper_and_preserves_bin_wrappers(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
