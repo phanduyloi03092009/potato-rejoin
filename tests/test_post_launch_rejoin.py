@@ -89,6 +89,7 @@ def _write_hb_file(
         payload["errorTimestamp"] = error_timestamp
     path = ws / f"potato_heartbeat_{uid}.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
+    os.utime(path, (ts, ts))
     return path
 
 

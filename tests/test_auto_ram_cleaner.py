@@ -49,7 +49,7 @@ from potato_rejoin.optimizer import (
 from potato_rejoin.setup_wizard import deploy_lua_bridge, render_customized_bridge_luau
 from potato_rejoin.termux_menu import run_simple_menu
 
-EXPECTED_BRIDGE_SHA256 = "8b4cc73e0d5ff073ffcaf97d675421efa5a5a7468c234a72868dd64817667948"
+EXPECTED_BRIDGE_SHA256 = "b11131510d8407c75b66233f7eca344eb37427a7286b07a6bb3a56e3874c8ce4"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
