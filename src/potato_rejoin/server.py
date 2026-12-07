@@ -34,6 +34,7 @@ from .screen_detector import analyze_roblox_screen
 LOGGER = logging.getLogger(__name__)
 
 MAX_REQUEST_BODY_BYTES = 1_048_576
+_DRAIN_BODY_MAX_BYTES = 65_536
 _GZIP_MIN_BYTES = 1024
 _DEFAULT_REQUEST_TIMEOUT_SEC = 15.0
 _HTML_CACHE_MAX_ENTRIES = 8
@@ -41,7 +42,7 @@ _MAX_ANALYSIS_HEADER_BYTES = 4096
 _SCREENCAP_WAIT_TIMEOUT_SEC = 35.0
 VALID_CONTROL_ACTIONS = frozenset({"pause", "resume", "rejoin_now", "restore_display"})
 VALID_DASHBOARD_ACTIONS = frozenset({"scan_packages", "check_cookies", "deploy_bridge"})
-_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,31}$")
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
 _ACTION_ALIASES = {
     "pause": "pause",
     "resume": "resume",
@@ -186,6 +187,31 @@ def sanitize_config_for_api(raw_config: Any) -> dict[str, Any]:
     return cloned
 
 
+def _sanitize_api_response_block(block: dict[str, Any]) -> None:
+    """Recursively mask cookies, bearer tokens, webhook URLs, and bot tokens in API response dicts."""
+    if block.get("cookie_env_or_ref"):
+        block["cookie_env_or_ref"] = _mask_cookie_ref(str(block["cookie_env_or_ref"]))
+    _sanitize_config_block(block)
+    for nested_key in ("account", "config", "result"):
+        nested = block.get(nested_key)
+        if isinstance(nested, dict):
+            if nested.get("cookie_env_or_ref"):
+                nested["cookie_env_or_ref"] = _mask_cookie_ref(str(nested["cookie_env_or_ref"]))
+            _sanitize_config_block(nested)
+            if isinstance(nested.get("account"), dict) and nested["account"].get("cookie_env_or_ref"):
+                nested["account"]["cookie_env_or_ref"] = _mask_cookie_ref(
+                    str(nested["account"]["cookie_env_or_ref"])
+                )
+            if isinstance(nested.get("config"), dict):
+                _sanitize_config_block(nested["config"])
+        elif isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, dict):
+                    if item.get("cookie_env_or_ref"):
+                        item["cookie_env_or_ref"] = _mask_cookie_ref(str(item["cookie_env_or_ref"]))
+                    _sanitize_config_block(item)
+
+
 @dataclass(frozen=True)
 class ControlCommand:
     """Control action queued from POST /api/control for WatchdogEngine."""
@@ -270,11 +296,15 @@ class DashboardState:
         ] = None
 
         self._account_statuses: dict[str, AccountRuntimeStatus] = {}
+        self._registered_account_ids: set[str] = set()
+        self._status_seq = 0
+        self._status_touch_seq: dict[str, int] = {}
         self._control_queue: deque[ControlCommand] = deque(maxlen=256)
         self._next_cmd_id = 1
 
         if accounts:
             for acc in accounts:
+                self._registered_account_ids.add(acc.id)
                 self._account_statuses[acc.id] = AccountRuntimeStatus(
                     account_id=acc.id,
                     name=acc.name,
@@ -315,6 +345,8 @@ class DashboardState:
         """Single-flight screencap capture + PNG analysis with optional TTL cache."""
         provider = self.screencap_provider
         if provider is None:
+            with self._screencap_cond:
+                self._screencap_cache = None
             return None, (HTTPStatus.NOT_FOUND, "Screencap provider is not configured"), None, None
 
         with self._screencap_cond:
@@ -345,6 +377,7 @@ class DashboardState:
                         return active.result
                     current_provider = self.screencap_provider
                     if current_provider is None:
+                        self._screencap_cache = None
                         return None, (HTTPStatus.NOT_FOUND, "Screencap provider is not configured"), None, None
                     provider = current_provider
                     continue
@@ -487,16 +520,45 @@ class DashboardState:
                     return st
         return None
 
+    def _max_standalone_statuses(self) -> int:
+        raw = getattr(self.heartbeat_store, "_max_buckets", 128)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+        return 128
+
+    def _evict_unregistered_statuses_locked(self, *, keep_key: Optional[str] = None) -> None:
+        cap = self._max_standalone_statuses()
+        store_registered = getattr(self.heartbeat_store, "_registered_accounts", ())
+        registered = self._registered_account_ids | set(store_registered)
+        while len(self._account_statuses) > cap:
+            victim_key: Optional[str] = None
+            victim_seq: Optional[int] = None
+            for k in self._account_statuses:
+                if k == keep_key or k in registered:
+                    continue
+                seq = self._status_touch_seq.get(k, 0)
+                if victim_seq is None or seq < victim_seq:
+                    victim_seq = seq
+                    victim_key = k
+            if victim_key is None:
+                break
+            self._account_statuses.pop(victim_key, None)
+            self._status_touch_seq.pop(victim_key, None)
+
+    def _touch_status_locked(self, account_key: str) -> None:
+        self._status_seq += 1
+        self._status_touch_seq[account_key] = self._status_seq
+        self._evict_unregistered_statuses_locked(keep_key=account_key)
+
     def record_http_heartbeat(self, data: Mapping[str, Any], *, now: Optional[float] = None) -> tuple[str, HeartbeatPayload]:
         now_ts = time.time() if now is None else float(now)
         if not math.isfinite(now_ts):
             now_ts = time.time()
         clean_data = _sanitize_json_value(dict(data))
+        if clean_data.get("timestamp") is None and clean_data.get("ts") is not None:
+            clean_data.pop("timestamp", None)
         payload = HeartbeatPayload.from_dict(clean_data, source="http", received_at=now_ts)
-        if (
-            clean_data.get("timestamp") is None
-            and clean_data.get("ts") is None
-        ) or not math.isfinite(payload.timestamp):
+        if not math.isfinite(payload.timestamp) or payload.timestamp <= 0.0:
             payload.timestamp = now_ts
         if not math.isfinite(payload.received_at):
             payload.received_at = now_ts
@@ -541,6 +603,7 @@ class DashboardState:
                 ):
                     st.state = "running"
                 st.updated_at = now_ts
+                self._touch_status_locked(st.account_id)
         return key, payload
 
     def record_http_event(self, data: Mapping[str, Any], *, now: Optional[float] = None) -> tuple[str, DetectionEvent]:
@@ -587,11 +650,22 @@ class DashboardState:
                 pass
 
         details: dict[str, Any] = {}
-        for k in ("username", "userId", "user_id", "placeId", "place_id", "jobId", "job_id", "teleportResult"):
+        for k in (
+            "username",
+            "userId",
+            "user_id",
+            "placeId",
+            "place_id",
+            "jobId",
+            "job_id",
+            "teleportResult",
+            "teleport_result",
+        ):
             if k in data and data[k] is not None:
                 clean_val = _sanitize_json_value(data[k])
                 if clean_val is not None:
                     details[k] = clean_val
+        details["received_at"] = now_ts
 
         acc_str = str(raw_acc).strip() if raw_acc is not None else ""
         pkg_str = str(raw_pkg).strip() if raw_pkg is not None else ""
@@ -621,10 +695,12 @@ class DashboardState:
                 )
                 self._account_statuses[key] = st
             if st is not None:
-                st.last_error_code = event.error_code
+                if event.error_code is not None:
+                    st.last_error_code = event.error_code
                 st.last_error_message = event.message or st.last_error_message
                 st.last_event_kind = event.kind
                 st.updated_at = now_ts
+                self._touch_status_locked(st.account_id)
         return key, event
 
     def check_bearer_auth(self, authorization_header: Optional[str]) -> bool:
@@ -644,8 +720,11 @@ class DashboardState:
     def build_status_snapshot(self, *, now: Optional[float] = None) -> dict[str, Any]:
         """Build the live JSON payload returned by GET /api/status."""
         now_ts = time.time() if now is None else float(now)
-        if self.status_provider is not None:
-            provided = dict(self.status_provider())
+        if not math.isfinite(now_ts):
+            now_ts = time.time()
+        provider = self.status_provider
+        if provider is not None:
+            provided = dict(provider())
             provided.setdefault("ok", True)
             provided.setdefault("tool_name", self.tool_name)
             provided.setdefault("uptime_sec", round(max(0.0, time.monotonic() - self.started_at), 2))
@@ -1010,10 +1089,13 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
   </header>
 
   <div id="banner" class="banner"></div>
+  <div id="unmatchedAlert" class="banner" style="border-color:var(--warn);color:#fde68a;" hidden></div>
 
   <section class="stats">
     <div class="stat-card"><div class="stat-label">Thời gian chạy / Uptime</div><div id="statUptime" class="stat-val">-</div></div>
     <div class="stat-card"><div class="stat-label">Chế độ / Backend</div><div id="statBackend" class="stat-val">-</div></div>
+    <div class="stat-card"><div class="stat-label">Thiết bị / Host CPU &amp; RAM</div><div id="statSystem" class="stat-val">-</div></div>
+    <div class="stat-card"><div class="stat-label">Tối ưu / Optimizer</div><div id="statOptimizer" class="stat-val" style="font-size:0.9rem;">-</div></div>
     <div class="stat-card"><div class="stat-label">Tài khoản / Accounts</div><div id="statAccounts" class="stat-val">0</div></div>
     <div class="stat-card"><div class="stat-label">Đang khỏe / Healthy</div><div id="statHealthy" class="stat-val">0</div></div>
     <div class="stat-card"><div class="stat-label">Cảnh báo &amp; Dừng / Errors</div><div id="statErrors" class="stat-val">0</div></div>
@@ -1129,6 +1211,10 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
             <input id="accCookieRef" name="cookie_env_or_ref" type="text" placeholder="env:ROBLOX_COOKIE_1">
           </div>
           <div class="field">
+            <label for="accBackupCookies">Backup Cookies File (optional)</label>
+            <input id="accBackupCookies" name="backup_cookies_file" type="text" placeholder="/path/to/backup_cookies.txt">
+          </div>
+          <div class="field">
             <label for="accUserId">Roblox User ID (optional)</label>
             <input id="accUserId" name="user_id" type="number" min="1" placeholder="Optional">
           </div>
@@ -1147,6 +1233,10 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="field">
             <label for="accMaxRejoins">Max Rejoins / Hour</label>
             <input id="accMaxRejoins" name="max_rejoins_per_hour" type="number" min="0" value="12">
+          </div>
+          <div class="field-check">
+            <input id="accRequireHeartbeat" name="require_heartbeat" type="checkbox">
+            <label for="accRequireHeartbeat">Bắt buộc Heartbeat / Require Heartbeat</label>
           </div>
           <div class="field-check">
             <input id="accEnabled" name="enabled" type="checkbox" checked>
@@ -1206,8 +1296,12 @@ let editingHasMaskedCookie = false;
 let editingHasFullConfig = false;
 let lastScreenUrl = null;
 let autoCaptureTimer = null;
+let bannerTimer = null;
 let screenCaptureInFlight = false;
 let statusRefreshInFlight = false;
+let statusRefreshQueued = false;
+let statusRefreshPromise = null;
+let editOpenSeq = 0;
 
 function buildAuthHeaders(extra) {
   const headers = Object.assign({}, extra || {});
@@ -1252,13 +1346,19 @@ function showBanner(msg, isError) {
   el.style.borderColor = isError ? "var(--danger)" : "var(--ok)";
   el.style.color = isError ? "#fecaca" : "#bbf7d0";
   el.classList.add("show");
-  setTimeout(() => el.classList.remove("show"), 5000);
+  if (bannerTimer !== null) {
+    clearTimeout(bannerTimer);
+  }
+  bannerTimer = setTimeout(() => {
+    bannerTimer = null;
+    el.classList.remove("show");
+  }, 5000);
 }
 
 function badgeClass(acc) {
   if (acc.halted || acc.state === "halted" || acc.state === "error") return "b-danger";
-  if (acc.paused || acc.state === "paused") return "b-muted";
-  if (acc.state === "rejoining" || acc.state === "launching") return "b-warn";
+  if (acc.paused || acc.state === "paused" || acc.state === "disabled" || acc.enabled === false) return "b-muted";
+  if (acc.state === "rejoining" || acc.state === "launching" || acc.state === "awaiting_hb" || acc.state === "cooldown") return "b-warn";
   if (acc.state === "running" || acc.state === "healthy") return "b-ok";
   return "b-info";
 }
@@ -1446,6 +1546,7 @@ document.getElementById("autoCaptureToggle").addEventListener("change", (ev) => 
 });
 
 function resetAccountForm() {
+  editOpenSeq += 1;
   editingAccountId = null;
   editingHasMaskedCookie = false;
   editingHasFullConfig = false;
@@ -1459,9 +1560,11 @@ function resetAccountForm() {
   document.getElementById("accUserId").value = "";
   document.getElementById("accUsername").value = "";
   document.getElementById("accCookieRef").placeholder = "env:ROBLOX_COOKIE_1";
+  document.getElementById("accBackupCookies").value = "";
   document.getElementById("accCheckInterval").value = "15";
   document.getElementById("accHeartbeatTimeout").value = "60";
   document.getElementById("accMaxRejoins").value = "12";
+  document.getElementById("accRequireHeartbeat").checked = false;
   document.getElementById("accEnabled").checked = true;
   document.getElementById("editorModeSummary").textContent = "Quản lý tài khoản / Add Account";
   document.getElementById("editorHint").textContent = "";
@@ -1476,9 +1579,9 @@ function openAddAccountForm() {
 }
 
 async function openEditAccountForm(accountId, fallbackRuntime) {
-  if (!Object.prototype.hasOwnProperty.call(configAccountsById, accountId)) {
-    await refreshConfig();
-  }
+  const seq = ++editOpenSeq;
+  await refreshConfig();
+  if (seq !== editOpenSeq) return;
   const hasCfg = Object.prototype.hasOwnProperty.call(configAccountsById, accountId);
   if (!hasCfg && !configLoaded) {
     showBanner("Chưa tải được /api/config — thử lại trước khi sửa để tránh mất cấu hình / Config not loaded yet; cannot safely edit account.", true);
@@ -1503,11 +1606,13 @@ async function openEditAccountForm(accountId, fallbackRuntime) {
   document.getElementById("accShareCode").value = cfgAcc.share_code || "";
   document.getElementById("accLaunchData").value = cfgAcc.launch_data || "";
   document.getElementById("accWorkspace").value = cfgAcc.executor_workspace || "";
+  document.getElementById("accBackupCookies").value = cfgAcc.backup_cookies_file || "";
   document.getElementById("accUserId").value = cfgAcc.user_id ?? "";
   document.getElementById("accUsername").value = cfgAcc.username || "";
   document.getElementById("accCheckInterval").value = cfgAcc.check_interval_sec ?? 15;
   document.getElementById("accHeartbeatTimeout").value = cfgAcc.heartbeat_timeout_sec ?? 60;
   document.getElementById("accMaxRejoins").value = cfgAcc.max_rejoins_per_hour ?? 12;
+  document.getElementById("accRequireHeartbeat").checked = Boolean(cfgAcc.require_heartbeat);
   document.getElementById("accEnabled").checked = cfgAcc.enabled !== false;
 
   const cookieEl = document.getElementById("accCookieRef");
@@ -1539,6 +1644,7 @@ async function submitAccountForm(ev) {
   const shareCode = document.getElementById("accShareCode").value.trim() || null;
   const launchData = document.getElementById("accLaunchData").value.trim() || null;
   const workspace = document.getElementById("accWorkspace").value.trim() || null;
+  const backupCookiesFile = document.getElementById("accBackupCookies").value.trim() || null;
   const rawUserId = document.getElementById("accUserId").value.trim();
   const userId = rawUserId ? Math.trunc(Number(rawUserId)) : null;
   const username = document.getElementById("accUsername").value.trim() || null;
@@ -1546,6 +1652,7 @@ async function submitAccountForm(ev) {
   const checkInterval = Number(document.getElementById("accCheckInterval").value || 15);
   const hbTimeout = Number(document.getElementById("accHeartbeatTimeout").value || 60);
   const maxRejoins = Number(document.getElementById("accMaxRejoins").value || 12);
+  const requireHeartbeat = document.getElementById("accRequireHeartbeat").checked;
   const enabled = document.getElementById("accEnabled").checked;
 
   const partialEdit = Boolean(editingAccountId && !editingHasFullConfig);
@@ -1569,6 +1676,8 @@ async function submitAccountForm(ev) {
     payload.share_code = shareCode;
     payload.launch_data = launchData;
     payload.executor_workspace = workspace;
+    payload.backup_cookies_file = backupCookiesFile;
+    payload.require_heartbeat = requireHeartbeat;
   } else {
     if (cleanUserId !== null) payload.user_id = cleanUserId;
     if (username !== null) payload.username = username;
@@ -1577,6 +1686,8 @@ async function submitAccountForm(ev) {
     if (shareCode !== null) payload.share_code = shareCode;
     if (launchData !== null) payload.launch_data = launchData;
     if (workspace !== null) payload.executor_workspace = workspace;
+    if (backupCookiesFile !== null) payload.backup_cookies_file = backupCookiesFile;
+    if (requireHeartbeat) payload.require_heartbeat = true;
   }
   if (cookieInput) {
     payload.cookie_env_or_ref = cookieInput;
@@ -1708,6 +1819,52 @@ function renderEvents(events) {
   }).join("");
 }
 
+function renderOptimizerSummary(opt) {
+  const el = document.getElementById("statOptimizer");
+  if (!el) return;
+  if (!opt || typeof opt !== "object") {
+    el.textContent = "-";
+    return;
+  }
+  const flags = [];
+  if (opt.auto_ram_cleaner) {
+    const thr = opt.ram_trim_threshold_percent !== undefined && opt.ram_trim_threshold_percent !== null
+      ? opt.ram_trim_threshold_percent + "%"
+      : "";
+    flags.push("RAM Cleaner" + (thr ? " @" + thr : ""));
+  }
+  if (opt.lua_low_gfx) flags.push("Low-GFX");
+  if (opt.wake_lock) flags.push("WakeLock");
+  if (opt.disable_animations) flags.push("NoAnim");
+  if (opt.trim_caches) flags.push("TrimCache");
+  if (opt.max_account_ram_mb && Number(opt.max_account_ram_mb) > 0) {
+    flags.push("Max " + opt.max_account_ram_mb + "MB");
+  }
+  el.textContent = flags.length > 0 ? flags.join(", ") : "Off";
+}
+
+function renderUnmatchedErrors(items, totalCount) {
+  const el = document.getElementById("unmatchedAlert");
+  if (!el) return;
+  const list = Array.isArray(items) ? items : [];
+  const count = typeof totalCount === "number" && Number.isFinite(totalCount) ? totalCount : list.length;
+  if (list.length === 0 && count <= 0) {
+    el.hidden = true;
+    el.classList.remove("show");
+    el.textContent = "";
+    return;
+  }
+  const parts = list.slice(0, 3).map(ev => {
+    const who = ev.username || (ev.user_id ? "uid:" + ev.user_id : (ev.key || "unknown"));
+    const code = ev.error_code !== null && ev.error_code !== undefined ? " [Code " + ev.error_code + "]" : "";
+    const msg = ev.message ? " " + String(ev.message).slice(0, 80) : "";
+    return who + code + msg;
+  });
+  el.textContent = "Cảnh báo lỗi chưa khớp tài khoản / Unmatched errors (" + count + "): " + parts.join(" ; ");
+  el.hidden = false;
+  el.classList.add("show");
+}
+
 async function refreshConfig() {
   const badge = document.getElementById("configStatusBadge");
   try {
@@ -1716,10 +1873,16 @@ async function refreshConfig() {
       configLoaded = false;
       badge.className = "badge b-muted";
       badge.textContent = "Standalone";
+      renderOptimizerSummary(null);
       return;
     }
     const cfg = await res.json();
-    const list = Array.isArray(cfg.accounts) ? cfg.accounts : [];
+    const list = Array.isArray(cfg && cfg.accounts)
+      ? cfg.accounts
+      : (cfg && cfg.config && Array.isArray(cfg.config.accounts) ? cfg.config.accounts : []);
+    const opt = (cfg && typeof cfg.optimizer === "object" && cfg.optimizer)
+      ? cfg.optimizer
+      : (cfg && cfg.config && typeof cfg.config.optimizer === "object" && cfg.config.optimizer ? cfg.config.optimizer : null);
     const nextMap = Object.create(null);
     for (const acc of list) {
       if (acc && acc.id) nextMap[acc.id] = acc;
@@ -1728,47 +1891,72 @@ async function refreshConfig() {
     configLoaded = true;
     badge.className = "badge b-ok";
     badge.textContent = list.length + " configured";
+    renderOptimizerSummary(opt);
   } catch (_) {
     configLoaded = false;
     badge.className = "badge b-muted";
     badge.textContent = "Offline";
+    renderOptimizerSummary(null);
   }
 }
 
-async function refreshStatus() {
-  if (statusRefreshInFlight) return;
+async function _runStatusRefreshLoop() {
   statusRefreshInFlight = true;
   try {
-    const res = await fetch("/api/status", { cache: "no-store", headers: buildAuthHeaders() });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const data = await res.json();
-    document.getElementById("statUptime").textContent = fmtDuration(data.uptime_sec);
-    document.getElementById("statBackend").textContent = data.backend_mode || "-";
-    const summary = data.summary || {};
-    const accList = Array.isArray(data.accounts) ? data.accounts : [];
-    const rtMap = Object.create(null);
-    let uniqueErrOrHalted = 0;
-    for (const acc of accList) {
-      if (acc && acc.account_id) rtMap[acc.account_id] = acc;
-      if (acc && (acc.halted || acc.state === "halted" || acc.state === "error" || (acc.last_error_code !== null && acc.last_error_code !== undefined))) {
-        uniqueErrOrHalted += 1;
+    do {
+      statusRefreshQueued = false;
+      try {
+        const res = await fetch("/api/status", { cache: "no-store", headers: buildAuthHeaders() });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        document.getElementById("statUptime").textContent = fmtDuration(data.uptime_sec);
+        document.getElementById("statBackend").textContent = data.backend_mode || "-";
+        const sysCpu = typeof data.system_cpu_percent === "number" && Number.isFinite(data.system_cpu_percent)
+          ? data.system_cpu_percent.toFixed(1) + "%"
+          : "-";
+        const sysRam = typeof data.system_ram_percent === "number" && Number.isFinite(data.system_ram_percent)
+          ? data.system_ram_percent.toFixed(1) + "%"
+          : "-";
+        const sysEl = document.getElementById("statSystem");
+        if (sysEl) sysEl.textContent = "CPU " + sysCpu + " | RAM " + sysRam;
+        const summary = data.summary || {};
+        const accList = Array.isArray(data.accounts) ? data.accounts : [];
+        const rtMap = Object.create(null);
+        let uniqueErrOrHalted = 0;
+        for (const acc of accList) {
+          if (acc && acc.account_id) rtMap[acc.account_id] = acc;
+          if (acc && (acc.halted || acc.state === "halted" || acc.state === "error" || (acc.last_error_code !== null && acc.last_error_code !== undefined))) {
+            uniqueErrOrHalted += 1;
+          }
+        }
+        lastRuntimeAccounts = rtMap;
+        document.getElementById("statAccounts").textContent = String(summary.total_accounts ?? accList.length);
+        document.getElementById("statHealthy").textContent = String(summary.healthy ?? 0);
+        const errCount = accList.length > 0 ? uniqueErrOrHalted : Math.max(summary.errors ?? 0, summary.halted ?? 0);
+        document.getElementById("statErrors").textContent = String(errCount);
+        document.getElementById("statSync").textContent = fmtTime(data.timestamp);
+        document.getElementById("autoStatus").textContent = "Tự động cập nhật mỗi 2s / Auto-refresh 2s";
+        tokenInput.placeholder = data.auth_required ? "Bearer Token (bắt buộc / required)" : "Bearer Token (tùy chọn / optional)";
+        renderUnmatchedErrors(data.unmatched_error_events, data.unmatched_error_events_count);
+        renderAccounts(accList);
+        renderEvents(data.events || []);
+      } catch (err) {
+        document.getElementById("autoStatus").textContent = "Mất kết nối / Disconnected";
       }
-    }
-    lastRuntimeAccounts = rtMap;
-    document.getElementById("statAccounts").textContent = String(summary.total_accounts ?? accList.length);
-    document.getElementById("statHealthy").textContent = String(summary.healthy ?? 0);
-    const errCount = accList.length > 0 ? uniqueErrOrHalted : Math.max(summary.errors ?? 0, summary.halted ?? 0);
-    document.getElementById("statErrors").textContent = String(errCount);
-    document.getElementById("statSync").textContent = fmtTime(data.timestamp);
-    document.getElementById("autoStatus").textContent = "Tự động cập nhật mỗi 2s / Auto-refresh 2s";
-    tokenInput.placeholder = data.auth_required ? "Bearer Token (bắt buộc / required)" : "Bearer Token (tùy chọn / optional)";
-    renderAccounts(accList);
-    renderEvents(data.events || []);
-  } catch (err) {
-    document.getElementById("autoStatus").textContent = "Mất kết nối / Disconnected";
+    } while (statusRefreshQueued);
   } finally {
     statusRefreshInFlight = false;
+    statusRefreshPromise = null;
   }
+}
+
+function refreshStatus() {
+  if (statusRefreshInFlight) {
+    statusRefreshQueued = true;
+    return statusRefreshPromise || Promise.resolve();
+  }
+  statusRefreshPromise = _runStatusRefreshLoop();
+  return statusRefreshPromise;
 }
 
 async function refreshAll() {
@@ -1904,9 +2092,98 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(png_bytes)
 
+    def _parse_content_length_headers(self) -> tuple[Optional[int], Optional[tuple[int, str]]]:
+        cl_values = self.headers.get_all("Content-Length") or []
+        if not cl_values:
+            return None, None
+        parsed_lengths: list[int] = []
+        for raw_cl in cl_values:
+            for part in raw_cl.split(","):
+                tok = part.strip()
+                if not tok or not tok.isascii() or not tok.isdigit():
+                    return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
+                parsed_lengths.append(int(tok))
+        if not parsed_lengths or len(set(parsed_lengths)) != 1:
+            return None, (HTTPStatus.BAD_REQUEST, "Conflicting Content-Length headers")
+        return parsed_lengths[0], None
+
+    def _read_chunked_bytes(
+        self,
+        max_bytes: int,
+    ) -> tuple[Optional[bytes], Optional[tuple[int, str]]]:
+        chunks = bytearray()
+        total = 0
+        while True:
+            size_line = self.rfile.readline(4096)
+            if not size_line or not size_line.endswith(b"\n"):
+                return None, (HTTPStatus.BAD_REQUEST, "Malformed chunked transfer encoding")
+            size_part = size_line.split(b";", 1)[0].strip()
+            if not size_part or not all(ch in b"0123456789abcdefABCDEF" for ch in size_part):
+                return None, (HTTPStatus.BAD_REQUEST, "Invalid chunk size")
+            chunk_len = int(size_part, 16)
+            if chunk_len == 0:
+                for _ in range(64):
+                    trailer = self.rfile.readline(4096)
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                else:
+                    return None, (HTTPStatus.BAD_REQUEST, "Too many chunked trailers")
+                self._body_consumed = True
+                return bytes(chunks), None
+            if total + chunk_len > max_bytes:
+                return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload exceeds 1 MiB limit")
+            data = self.rfile.read(chunk_len)
+            if len(data) < chunk_len:
+                return None, (HTTPStatus.BAD_REQUEST, "Truncated chunked body")
+            crlf = self.rfile.read(2)
+            if crlf != b"\r\n":
+                return None, (HTTPStatus.BAD_REQUEST, "Malformed chunk terminator")
+            chunks.extend(data)
+            total += chunk_len
+
+    def _drain_unread_body(self, max_bytes: int = _DRAIN_BODY_MAX_BYTES) -> None:
+        """Drain small unread POST/DELETE bodies before early responses to avoid TCP RST."""
+        if getattr(self, "_body_consumed", False):
+            return
+        expect = (self.headers.get("Expect") or "").strip().lower()
+        if "100-continue" in expect:
+            return
+        te_values = self.headers.get_all("Transfer-Encoding") or []
+        cl_values = self.headers.get_all("Content-Length") or []
+        if te_values and cl_values:
+            return
+        if te_values:
+            codings = [
+                part.strip().lower()
+                for val in te_values
+                for part in val.split(",")
+                if part.strip()
+            ]
+            if codings == ["chunked"]:
+                try:
+                    self._read_chunked_bytes(max_bytes)
+                except (OSError, TimeoutError):
+                    pass
+                self._body_consumed = True
+            return
+        length, cl_err = self._parse_content_length_headers()
+        if cl_err is not None or length is None or length <= 0 or length > max_bytes:
+            return
+        remaining = length
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 8192))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, TimeoutError):
+            pass
+        self._body_consumed = True
+
     def _require_bearer_auth(self) -> bool:
         if self.state.check_bearer_auth(self.headers.get("Authorization")):
             return True
+        self._drain_unread_body()
         self._send_json(
             HTTPStatus.UNAUTHORIZED,
             {"ok": False, "error": "Unauthorized: invalid or missing bearer token"},
@@ -1917,23 +2194,46 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
         return self.state._capture_screencap_bytes()
 
     def _read_json_body(self) -> tuple[Optional[dict[str, Any]], Optional[tuple[int, str]]]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
-            return None, (HTTPStatus.LENGTH_REQUIRED, "Missing Content-Length header")
-        try:
-            length = int(raw_len.strip())
-        except ValueError:
-            return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
-        if length < 0:
-            return None, (HTTPStatus.BAD_REQUEST, "Negative Content-Length")
-        if length > MAX_REQUEST_BODY_BYTES:
-            return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload exceeds 1 MiB limit")
-        if length == 0:
-            return {}, None
+        te_values = self.headers.get_all("Transfer-Encoding") or []
+        cl_values = self.headers.get_all("Content-Length") or []
+        if te_values and cl_values:
+            return None, (
+                HTTPStatus.BAD_REQUEST,
+                "Conflicting Transfer-Encoding and Content-Length headers",
+            )
 
-        raw_bytes = self.rfile.read(length)
-        if len(raw_bytes) < length:
-            return None, (HTTPStatus.BAD_REQUEST, "Truncated JSON body")
+        if te_values:
+            codings = [
+                part.strip().lower()
+                for val in te_values
+                for part in val.split(",")
+                if part.strip()
+            ]
+            if codings != ["chunked"]:
+                return None, (HTTPStatus.BAD_REQUEST, "Unsupported Transfer-Encoding header")
+            raw_bytes, chunk_err = self._read_chunked_bytes(MAX_REQUEST_BODY_BYTES)
+            if chunk_err is not None:
+                return None, chunk_err
+            assert raw_bytes is not None
+            if not raw_bytes:
+                return {}, None
+        else:
+            if not cl_values:
+                return None, (HTTPStatus.LENGTH_REQUIRED, "Missing Content-Length header")
+            length, cl_err = self._parse_content_length_headers()
+            if cl_err is not None:
+                return None, cl_err
+            assert length is not None
+            if length > MAX_REQUEST_BODY_BYTES:
+                return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload exceeds 1 MiB limit")
+            if length == 0:
+                self._body_consumed = True
+                return {}, None
+            raw_bytes = self.rfile.read(length)
+            self._body_consumed = True
+            if len(raw_bytes) < length:
+                return None, (HTTPStatus.BAD_REQUEST, "Truncated JSON body")
+
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
@@ -1954,13 +2254,19 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
 
         qs = urllib.parse.parse_qs(parsed.query)
         raw_id: Any = qs.get("id", [None])[0] or qs.get("account_id", [None])[0] or path_account_id
-        if raw_id is None and allow_body and self.headers.get("Content-Length") is not None:
+        has_body_header = (
+            self.headers.get("Content-Length") is not None
+            or self.headers.get("Transfer-Encoding") is not None
+        )
+        if raw_id is None and allow_body and has_body_header:
             body, err = self._read_json_body()
             if err is not None:
                 self._send_json(err[0], {"ok": False, "error": err[1]})
                 return
             assert body is not None
             raw_id = body.get("id") if "id" in body else body.get("account_id")
+        elif has_body_header:
+            self._drain_unread_body()
 
         handler = self.state.account_delete_handler
         if handler is None:
@@ -1999,6 +2305,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             else {"ok": True, "result": to_serializable(res)}
         )
         out.setdefault("ok", True)
+        _sanitize_api_response_block(out)
         if out.get("ok") is False:
             err_msg = str(out.get("error") or "")
             status = HTTPStatus.NOT_FOUND if "not found" in err_msg.lower() else HTTPStatus.BAD_REQUEST
@@ -2082,6 +2389,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
 
     def do_POST(self) -> None:
+        self._body_consumed = False
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -2228,15 +2536,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
                 else {"ok": True, "result": to_serializable(res)}
             )
             out.setdefault("ok", True)
-            if out.get("cookie_env_or_ref"):
-                out["cookie_env_or_ref"] = _mask_cookie_ref(str(out["cookie_env_or_ref"]))
-            if isinstance(out.get("account"), dict) and out["account"].get("cookie_env_or_ref"):
-                out["account"]["cookie_env_or_ref"] = _mask_cookie_ref(
-                    str(out["account"]["cookie_env_or_ref"])
-                )
-            _sanitize_config_block(out)
-            if isinstance(out.get("config"), dict):
-                _sanitize_config_block(out["config"])
+            _sanitize_api_response_block(out)
             status = HTTPStatus.BAD_REQUEST if out.get("ok") is False else HTTPStatus.OK
             self._send_json(status, out)
             return
@@ -2293,13 +2593,16 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
                 else {"ok": True, "result": to_serializable(res)}
             )
             out.setdefault("ok", True)
+            _sanitize_api_response_block(out)
             status = HTTPStatus.BAD_REQUEST if out.get("ok") is False else HTTPStatus.OK
             self._send_json(status, out)
             return
 
+        self._drain_unread_body()
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
 
     def do_DELETE(self) -> None:
+        self._body_consumed = False
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path == "/api/config/account" or path.startswith("/api/config/account/"):
@@ -2309,6 +2612,7 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
                 path_id = raw_suffix or None
             self._handle_delete_account(parsed, path_account_id=path_id, allow_body=True)
             return
+        self._drain_unread_body()
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
 
 

@@ -135,7 +135,9 @@ def parse_private_server_input(raw_value: str) -> tuple[Optional[int], str]:
         place_id: Optional[int] = None
         m = re.search(r"/games/(\d+)", parsed.path)
         if m:
-            place_id = int(m.group(1))
+            parsed_val = int(m.group(1))
+            if parsed_val > 0:
+                place_id = parsed_val
         if place_id is None:
             place_id = _extract_place_id_from_qs(qs)
         return place_id, code
@@ -192,7 +194,12 @@ def build_roblox_uri(
         validate_launch_data(launch_data)
         encoded_launch_data = quote(launch_data, safe="")
 
-    if join_mode == "share_link" and override_place_id is None and override_job_id is None:
+    effective_override_job = (
+        str(override_job_id).strip() if override_job_id is not None else ""
+    )
+    has_override_job = bool(effective_override_job)
+
+    if join_mode == "share_link" and override_place_id is None and not has_override_job:
         raw_share = _get_field(profile, "share_code", None)
         if not raw_share or not str(raw_share).strip():
             raise ValueError("share_code is required when join_mode is 'share_link'")
@@ -278,7 +285,12 @@ def build_ios_shortcut_links(
         quote(launch_data, safe="") if (launch_data is not None and launch_data != "") else None
     )
 
-    if join_mode == "share_link" and override_place_id is None and override_job_id is None:
+    effective_override_job = (
+        str(override_job_id).strip() if override_job_id is not None else ""
+    )
+    has_override_job = bool(effective_override_job)
+
+    if join_mode == "share_link" and override_place_id is None and not has_override_job:
         raw_share = _get_field(profile, "share_code", None)
         code, link_type = parse_share_link_input(str(raw_share))
         share_params = [
@@ -377,11 +389,14 @@ def build_am_start_args(
         ]
 
     component: Optional[str] = None
-    if activity is not None and activity.strip():
+    if activity is not None:
+        if not isinstance(activity, str):
+            raise ValueError(f"activity must be a string, got {activity!r}")
         act = activity.strip()
-        if not _ACTIVITY_RE.match(act):
-            raise ValueError(f"Invalid Android activity name: {activity!r}")
-        component = act if "/" in act else f"{pkg}/{act}"
+        if act:
+            if not _ACTIVITY_RE.match(act):
+                raise ValueError(f"Invalid Android activity name: {activity!r}")
+            component = act if "/" in act else f"{pkg}/{act}"
 
     args = ["am", "start"]
     if validated_windowing_mode is not None:

@@ -635,6 +635,10 @@ def validate_config(cfg: PotatoConfig) -> None:
     if not isinstance(opt, OptimizerConfig):
         errors.append("optimizer: must be an OptimizerConfig instance")
     else:
+        for opt_bool_name in ("apply_on_start", "disable_animations", "trim_caches", "wake_lock"):
+            opt_bool_val = getattr(opt, opt_bool_name)
+            if not isinstance(opt_bool_val, bool):
+                errors.append(f"optimizer.{opt_bool_name}: must be bool (got {opt_bool_val!r})")
         if opt.wm_size is not None:
             match = _WM_SIZE_RE.match(opt.wm_size.strip()) if isinstance(opt.wm_size, str) else None
             if not match or int(match.group(1)) <= 0 or int(match.group(2)) <= 0:
@@ -704,12 +708,17 @@ def validate_config(cfg: PotatoConfig) -> None:
     if not isinstance(wh, WebhookConfig):
         errors.append("webhook: must be a WebhookConfig instance")
     else:
+        if not isinstance(wh.enabled, bool):
+            errors.append(f"webhook.enabled: must be bool (got {wh.enabled!r})")
         if not _is_finite_number(wh.min_interval_sec) or wh.min_interval_sec < 0:
             errors.append(f"webhook.min_interval_sec: must be >= 0 (got {wh.min_interval_sec!r})")
-        if wh.enabled and (not isinstance(wh.url, str) or not wh.url.strip()):
+        if wh.enabled is True and (not isinstance(wh.url, str) or not wh.url.strip()):
             errors.append("webhook.url: must be set to an http(s) URL when webhook.enabled is true")
         if wh.url is not None:
-            parsed = urlparse(wh.url) if isinstance(wh.url, str) else None
+            has_bad_chars = isinstance(wh.url, str) and any(
+                ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in wh.url
+            )
+            parsed = urlparse(wh.url) if (isinstance(wh.url, str) and not has_bad_chars) else None
             if parsed is None or parsed.scheme not in ("http", "https") or not parsed.netloc:
                 errors.append(f"webhook.url: invalid http(s) URL ({wh.url!r})")
         if wh.mention_role_id is not None and (

@@ -6,16 +6,22 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import importlib.resources
 import inspect
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse
 
 from . import cookie_vault
 from .backends import PrivilegeBackend
 from .config import validate_config
-from .launcher import parse_private_server_input, parse_share_link_input
+from .launcher import (
+    _extract_place_id_from_qs,
+    parse_private_server_input,
+    parse_share_link_input,
+)
 from .models import (
     AccountProfile,
     BackendMode,
@@ -443,7 +449,7 @@ def discover_executor_paths(
     # Also probe Android/data/<pkg>/files/... (including safe os.path.exists on termux_basic
     # for Android <=10 / relaxed-FUSE cloud phones).
     probe_pkgs = list(packages) if packages is not None else []
-    if not probe_pkgs and backend is not None:
+    if packages is None and backend is not None:
         try:
             probe_pkgs = _list_packages_safe(backend, DEFAULT_PACKAGE_PREFIXES)
         except Exception:
@@ -551,8 +557,16 @@ def _resolve_wizard_join_target(
         has_vip_code_marker = (
             "privateserverlinkcode=" in lower_url or "linkcode=" in lower_url
         )
-        has_share_marker = "/share" in lower_url or "share_links" in lower_url
-        has_games_marker = "/games/" in lower_url
+        has_share_marker = (
+            "/share" in lower_url
+            or "share_links" in lower_url
+            or lower_url.startswith("share?")
+        )
+        has_games_marker = (
+            "/games/" in lower_url
+            or lower_url.startswith("games/")
+            or "experiences/start" in lower_url
+        )
 
         if has_vip_code_marker:
             parsed_place, ps_code = parse_private_server_input(parse_url)
@@ -578,14 +592,23 @@ def _resolve_wizard_join_target(
             return JoinMode.SHARE_LINK, place_id, None, stored_share
 
         if has_games_marker:
-            game_match = re.search(r"/games/(\d+)", parse_url)
+            extracted_place: Optional[int] = None
+            game_match = re.search(r"(?:^|/)games/(\d+)", parse_url)
             if game_match and int(game_match.group(1)) > 0:
+                extracted_place = int(game_match.group(1))
+            else:
+                parsed_game = urlparse(parse_url)
+                if parsed_game.query:
+                    extracted_place = _extract_place_id_from_qs(
+                        parse_qs(parsed_game.query, keep_blank_values=True)
+                    )
+            if extracted_place is not None and extracted_place > 0:
                 target_mode = (
                     requested_mode
                     if requested_mode in (JoinMode.PUBLIC, JoinMode.AUTO_HOP)
                     else JoinMode.PUBLIC
                 )
-                return target_mode, int(game_match.group(1)), None, None
+                return target_mode, extracted_place, None, None
 
         if requested_mode == JoinMode.SHARE_LINK:
             share_code, link_type = parse_share_link_input(parse_url)
@@ -634,15 +657,25 @@ def auto_setup_config(
     """Scan device Roblox packages and executor folders to build a validated ``PotatoConfig``."""
     if isinstance(server_port, bool) or not isinstance(server_port, int) or not (1 <= server_port <= 65535):
         raise ValueError(f"server_port must be an integer in 1..65535, got {server_port!r}")
-    for field_name, raw_val in (
-        ("startup_grace_sec", startup_grace_sec),
-        ("launch_stagger_sec", launch_stagger_sec),
-        ("heartbeat_timeout_sec", heartbeat_timeout_sec),
+    for field_name, raw_val, allow_zero in (
+        ("startup_grace_sec", startup_grace_sec, True),
+        ("launch_stagger_sec", launch_stagger_sec, True),
+        ("heartbeat_timeout_sec", heartbeat_timeout_sec, False),
     ):
-        if raw_val is not None and (
-            isinstance(raw_val, bool) or not isinstance(raw_val, (int, float))
+        if raw_val is None:
+            continue
+        if (
+            isinstance(raw_val, bool)
+            or not isinstance(raw_val, (int, float))
+            or not math.isfinite(float(raw_val))
         ):
             raise ValueError(f"{field_name} must be a finite number, got {raw_val!r}")
+        fval = float(raw_val)
+        if allow_zero:
+            if fval < 0.0:
+                raise ValueError(f"{field_name} must be >= 0, got {raw_val!r}")
+        elif fval <= 0.0:
+            raise ValueError(f"{field_name} must be > 0, got {raw_val!r}")
 
     if package_prefixes is None:
         eff_prefixes = list(DEFAULT_PACKAGE_PREFIXES)
@@ -1003,9 +1036,14 @@ def deploy_lua_bridge(
         filenames.append("potato_bridge.lua")
 
     seen_dirs: list[str] = []
+    seen_dir_keys: set[str] = set()
     for raw_dir in target_dirs:
         s_dir = str(raw_dir).strip()
-        if s_dir and s_dir not in seen_dirs:
+        if not s_dir:
+            continue
+        norm_key = s_dir.replace("\\", "/").rstrip("/") or "/"
+        if norm_key not in seen_dir_keys:
+            seen_dir_keys.add(norm_key)
             seen_dirs.append(s_dir)
 
     results: list[dict[str, Any]] = []

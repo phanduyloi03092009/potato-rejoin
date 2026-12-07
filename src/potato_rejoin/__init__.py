@@ -102,6 +102,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     "set_freeform_multi_window": "optimizer",
     "trim_running_packages_memory": "optimizer",
     # parsers
+    "compute_host_cpu_percent": "parsers",
+    "parse_host_cpu_stat": "parsers",
     "parse_meminfo_percent": "parsers",
     # screen_detector
     "ScreenAnalysisResult": "screen_detector",
@@ -187,6 +189,7 @@ __all__ = [
     "build_menu_status_header",
     "coalesce_unset",
     "compute_backoff_delay",
+    "compute_host_cpu_percent",
     "config_from_dict",
     "config_to_dict",
     "decode_png_rgba",
@@ -212,6 +215,7 @@ __all__ = [
     "logout_cookie",
     "parse_account_entry_line",
     "parse_error_code_from_message",
+    "parse_host_cpu_stat",
     "parse_meminfo_percent",
     "read_all_workspace_heartbeats",
     "read_bridge_template_text",

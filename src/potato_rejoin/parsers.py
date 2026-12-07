@@ -15,11 +15,11 @@ _COMPONENT_RE = re.compile(rf"({_PKG_PATTERN})/([A-Za-z0-9_.$]+)")
 _DOTTED_PKG_RE = re.compile(rf"\b({_PKG_PATTERN})\b")
 
 _MEMINFO_PID_RE = re.compile(r"MEMINFO in pid\s+(\d+)", re.IGNORECASE)
-_TOTAL_PSS_RE = re.compile(r"TOTAL\s+PSS:\s*([\d,]+)", re.IGNORECASE)
-_TOTAL_RSS_RE = re.compile(r"TOTAL\s+RSS:\s*([\d,]+)", re.IGNORECASE)
-_TOTAL_SWAP_PSS_RE = re.compile(r"TOTAL\s+SWAP\s+PSS:\s*([\d,]+)", re.IGNORECASE)
+_TOTAL_PSS_RE = re.compile(r"TOTAL\s+PSS:\s*(\d[\d,]*)", re.IGNORECASE)
+_TOTAL_RSS_RE = re.compile(r"TOTAL\s+RSS:\s*(\d[\d,]*)", re.IGNORECASE)
+_TOTAL_SWAP_PSS_RE = re.compile(r"TOTAL\s+SWAP\s+PSS:\s*(\d[\d,]*)", re.IGNORECASE)
 _TOTAL_ROW_RE = re.compile(r"^\s*TOTAL:?\s+([\d,\s]+)$", re.IGNORECASE)
-_TOTAL_COLON_RE = re.compile(r"^\s*TOTAL:\s*([\d,]+)\b", re.IGNORECASE)
+_TOTAL_COLON_RE = re.compile(r"^\s*TOTAL:\s*(\d[\d,]*)\b", re.IGNORECASE)
 
 _LMKD_RE = re.compile(
     r"(?:lmkd|lowmemorykiller)\b.*?\bKill(?:ing)?\s+'([^']+)'\s*\((\d+)\)",
@@ -272,7 +272,7 @@ def parse_host_cpu_stat(raw: str) -> Optional[tuple[int, int]]:
             if not (tok.isascii() and tok.isdigit()):
                 return None
             values.append(int(tok))
-        total_ticks = sum(values)
+        total_ticks = sum(values[:8])
         idle_ticks = values[3] + (values[4] if len(values) >= 5 else 0)
         return (total_ticks, idle_ticks)
 
@@ -580,6 +580,9 @@ def parse_logcat_events(
     sigsegv_pid: Optional[int] = None
     sigsegv_first_line: str = ""
     sigsegv_signal: str = "SIGSEGV"
+    recent_tomb_idx: Optional[int] = None
+    recent_tomb_pkg: Optional[str] = None
+    recent_tomb_pid: Optional[int] = None
 
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -659,19 +662,45 @@ def parse_logcat_events(
             continue
 
         # 4. Native crash signals (SIGSEGV/SIGABRT/SIGBUS/SIGILL) in libroblox.so
+        stripped_low = stripped.lower()
+        if "*** ***" in stripped:
+            recent_tomb_idx = None
+            recent_tomb_pkg = None
+            recent_tomb_pid = None
+            sigsegv_window_start = None
+            sigsegv_pkg = None
+            sigsegv_pid = None
+        else:
+            hdr_tomb_m = _TOMBSTONE_PKG_RE.search(stripped)
+            if hdr_tomb_m:
+                hdr_pid_m = _TOMBSTONE_PID_RE.search(stripped)
+                recent_tomb_idx = idx
+                recent_tomb_pkg = hdr_tomb_m.group(1)
+                recent_tomb_pid = (
+                    int(hdr_pid_m.group(1)) if hdr_pid_m else _extract_logcat_pid(stripped)
+                )
+
         sig_m = _NATIVE_SIGNAL_RE.search(stripped)
         if sig_m:
             sig_name = sig_m.group(1)
+            has_recent_tomb = recent_tomb_idx is not None and (idx - recent_tomb_idx) <= 15
             tomb_m = _TOMBSTONE_PKG_RE.search(stripped)
             if tomb_m:
                 found_pkg = tomb_m.group(1)
-            elif "build fingerprint:" in stripped.lower():
+            elif has_recent_tomb and recent_tomb_pkg is not None:
+                found_pkg = recent_tomb_pkg
+            elif "build fingerprint:" in stripped_low or "abort message:" in stripped_low:
                 found_pkg = None
             else:
                 cands = _extract_package_candidates(stripped)
                 found_pkg = cands[0] if cands else None
             tomb_pid_m = _TOMBSTONE_PID_RE.search(stripped)
-            line_pid = int(tomb_pid_m.group(1)) if tomb_pid_m else _extract_logcat_pid(stripped)
+            if tomb_pid_m:
+                line_pid = int(tomb_pid_m.group(1))
+            elif has_recent_tomb and recent_tomb_pid is not None:
+                line_pid = recent_tomb_pid
+            else:
+                line_pid = _extract_logcat_pid(stripped)
             if "libroblox.so" in stripped:
                 if (found_pkg is None or ":" not in found_pkg) and (
                     target is None or found_pkg is None or found_pkg == target
@@ -689,6 +718,9 @@ def parse_logcat_events(
                 sigsegv_window_start = None
                 sigsegv_pkg = None
                 sigsegv_pid = None
+                recent_tomb_idx = None
+                recent_tomb_pkg = None
+                recent_tomb_pid = None
             elif (
                 sigsegv_window_start is not None
                 and idx - sigsegv_window_start <= 50
@@ -697,10 +729,14 @@ def parse_logcat_events(
                 # DEBUG repeats the signal line inside the same tombstone; keep prior pkg/pid.
                 if tomb_m:
                     sigsegv_pkg = tomb_m.group(1)
+                elif has_recent_tomb and recent_tomb_pkg is not None:
+                    sigsegv_pkg = recent_tomb_pkg
                 elif sigsegv_pkg is None and found_pkg is not None:
                     sigsegv_pkg = found_pkg
                 if tomb_pid_m:
                     sigsegv_pid = int(tomb_pid_m.group(1))
+                elif has_recent_tomb and recent_tomb_pid is not None:
+                    sigsegv_pid = recent_tomb_pid
                 elif sigsegv_pid is None and line_pid is not None:
                     sigsegv_pid = line_pid
             else:
@@ -716,7 +752,11 @@ def parse_logcat_events(
                 tomb_m = _TOMBSTONE_PKG_RE.search(stripped)
                 if tomb_m:
                     sigsegv_pkg = tomb_m.group(1)
-                elif sigsegv_pkg is None and "build fingerprint:" not in stripped.lower():
+                elif (
+                    sigsegv_pkg is None
+                    and "build fingerprint:" not in stripped_low
+                    and "abort message:" not in stripped_low
+                ):
                     cands = _extract_package_candidates(stripped)
                     if cands:
                         sigsegv_pkg = cands[0]
@@ -740,6 +780,9 @@ def parse_logcat_events(
                     sigsegv_window_start = None
                     sigsegv_pkg = None
                     sigsegv_pid = None
+                    recent_tomb_idx = None
+                    recent_tomb_pkg = None
+                    recent_tomb_pid = None
                     continue
             else:
                 sigsegv_window_start = None
@@ -757,13 +800,15 @@ def parse_logcat_events(
                 if not proc_m:
                     continue
                 cand_pkg = proc_m.group(1)
-                cand_pid = int(proc_m.group(2)) if proc_m.group(2) else _extract_logcat_pid(lookahead)
-                if fallback_match is None:
-                    fallback_match = (cand_pkg, cand_pid)
                 la_pid = _extract_logcat_pid(lookahead)
-                if (header_pid is not None and (cand_pid == header_pid or la_pid == header_pid)) or (
-                    "androidruntime" in lookahead.lower()
-                ):
+                cand_pid = int(proc_m.group(2)) if proc_m.group(2) else la_pid
+                pid_unknown = header_pid is None or (cand_pid is None and la_pid is None)
+                if fallback_match is None and pid_unknown:
+                    fallback_match = (cand_pkg, cand_pid)
+                if (
+                    header_pid is not None
+                    and (cand_pid == header_pid or la_pid == header_pid)
+                ) or ("androidruntime" in lookahead.lower() and pid_unknown):
                     found_pkg = cand_pkg
                     if cand_pid is not None:
                         found_pid = cand_pid

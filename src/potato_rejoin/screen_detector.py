@@ -166,6 +166,53 @@ def _decode_png_rgb_pure(
     return width, height, rgb_buf
 
 
+def _validate_png_idat_zlib(
+    width: int,
+    height: int,
+    color_type: int,
+    idat_parts: Sequence[Union[bytes, memoryview]],
+) -> None:
+    """Bounded streaming zlib validation ensuring exact scanline length and clean EOF."""
+    bpp = 3 if color_type == 2 else 4
+    expected_len = height * (1 + width * bpp)
+    limit = expected_len + 1
+    try:
+        decomp = zlib.decompressobj()
+        total = 0
+        for part in idat_parts:
+            buf: Union[bytes, memoryview] = part
+            while buf:
+                remaining = limit - total
+                if remaining <= 0:
+                    raise ValueError(
+                        f"PNG decompressed byte length exceeds expected {expected_len}"
+                    )
+                step = remaining if remaining < 262144 else 262144
+                out = decomp.decompress(buf, step)
+                total += len(out)
+                if total > expected_len:
+                    raise ValueError(
+                        f"PNG decompressed byte length exceeds expected {expected_len}"
+                    )
+                buf = decomp.unconsumed_tail
+        if not decomp.eof:
+            tail = decomp.flush()
+            total += len(tail)
+            if total > expected_len:
+                raise ValueError(
+                    f"PNG decompressed byte length exceeds expected {expected_len}"
+                )
+        if not decomp.eof:
+            raise ValueError("Truncated PNG zlib stream")
+    except zlib.error as exc:
+        raise ValueError(f"Corrupted PNG zlib stream: {exc}") from exc
+
+    if total != expected_len:
+        raise ValueError(
+            f"PNG decompressed byte length mismatch: expected {expected_len}, got {total}"
+        )
+
+
 def _decode_png_rgb_bytearray(
     png_bytes: Union[bytes, bytearray, memoryview],
     *,
@@ -180,6 +227,8 @@ def _decode_png_rgb_bytearray(
 
     offset = 8
     seen_ihdr = False
+    seen_idat = False
+    idat_closed = False
     seen_iend = False
     width = 0
     height = 0
@@ -234,11 +283,19 @@ def _decode_png_rgb_bytearray(
             if chunk_type == b"IHDR":
                 raise ValueError("Duplicate IHDR chunk")
             if chunk_type == b"IDAT":
+                if idat_closed:
+                    raise ValueError("Non-contiguous IDAT chunks in PNG stream")
+                seen_idat = True
                 idat_parts.append(chunk_mv)
             elif chunk_type == b"IEND":
                 if length != 0:
                     raise ValueError("Non-empty IEND chunk")
+                if seen_idat:
+                    idat_closed = True
                 seen_iend = True
+            else:
+                if seen_idat:
+                    idat_closed = True
 
         offset = crc_end
 
@@ -246,6 +303,7 @@ def _decode_png_rgb_bytearray(
         raise ValueError("Missing required PNG IHDR, IDAT, or IEND chunk")
 
     if _use_pil and _PIL_IMAGE is not None:
+        _validate_png_idat_zlib(width, height, color_type, idat_parts)
         bomb_err = getattr(_PIL_IMAGE, "DecompressionBombError", ())
         try:
             with _PIL_IMAGE.open(io.BytesIO(png_bytes)) as img:

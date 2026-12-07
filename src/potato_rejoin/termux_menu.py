@@ -87,6 +87,7 @@ from .setup_wizard import (
 from .webhook import COLOR_INFO, DiscordWebhookNotifier
 
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,31}$")
+_ANDROID_PKG_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _KEEP_SENTINEL = "*** (keep)"
 _ALIAS_BLOCK_START = "# >>> potato-rejoin aliases >>>"
 _ALIAS_BLOCK_END = "# <<< potato-rejoin aliases <<<"
@@ -1186,6 +1187,114 @@ def install_termux_shortcut_and_alias(
     }
 
 
+def _format_http_endpoint(raw_host: Optional[str], port: int) -> str:
+    host = str(raw_host or "").strip()
+    if host in ("", "0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    elif ":" in host and not (host.startswith("[") and host.endswith("]")):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _is_fake_su_or_tsu_stub(path: str) -> bool:
+    """Return True if *path* is Termux's fake `su`/`tsu` wrapper stub."""
+    if not path:
+        return False
+    norm = str(path).strip().replace("\\", "/")
+    base = norm.rsplit("/", 1)[-1].lower()
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(65537)
+    except OSError:
+        env_prefix = (os.environ.get("PREFIX") or "").strip().rstrip("/").replace("\\", "/")
+        return base == "su" and (
+            norm.endswith("/com.termux/files/usr/bin/su")
+            or norm.endswith("/com.termux/files/usr/bin/applets/su")
+            or (bool(env_prefix) and norm in (f"{env_prefix}/bin/su", f"{env_prefix}/bin/applets/su"))
+        )
+    if head.startswith(b"\x7fELF"):
+        return False
+    if len(head) <= 65536:
+        low = head.lower()
+        if b"no su program found" in low or b"no superuser binary" in low:
+            return True
+    return False
+
+
+_BOOT_SU_FALLBACK_PATHS: tuple[str, ...] = (
+    "/system/bin/su",
+    "/system/xbin/su",
+    "/sbin/su",
+    "/debug_ramdisk/su",
+    "/su/bin/su",
+    "/vendor/bin/su",
+    "/system_ext/bin/su",
+    "/product/bin/su",
+    "/odm/bin/su",
+    "/data/adb/ksu/bin/su",
+    "/data/adb/ap/bin/su",
+    "/data/adb/magisk/su",
+    "/data/local/bin/su",
+    "/data/local/xbin/su",
+    "/data/local/tmp/su",
+    "/system/xbin/daemonsu",
+    "/system/bin/.ext/.su",
+    "/system/bin/failsafe/su",
+)
+
+
+def _has_real_su_or_tsu() -> bool:
+    """Return True when a non-stub `su` or `tsu` binary is available."""
+    for name in ("su", "tsu"):
+        cand = shutil.which(name)
+        if cand and not _is_fake_su_or_tsu_stub(cand):
+            return True
+    if os.name != "nt":
+        for cand in _BOOT_SU_FALLBACK_PATHS:
+            try:
+                if os.path.isfile(cand) and os.access(cand, os.X_OK) and not _is_fake_su_or_tsu_stub(cand):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _run_watchdog_with_wakelock(
+    cli: Any,
+    run_args: argparse.Namespace,
+    *,
+    acquire_wakelock: bool,
+) -> Any:
+    """Invoke ``cli._cmd_run`` with a guarded ``termux-wake-lock``/``unlock`` lifecycle."""
+    wake_lock_active = False
+    if acquire_wakelock and shutil.which("termux-wake-lock"):
+        try:
+            res = subprocess.run(
+                ["termux-wake-lock"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            wake_lock_active = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            wake_lock_active = False
+    try:
+        return cli._cmd_run(run_args)
+    finally:
+        if wake_lock_active and shutil.which("termux-wake-unlock"):
+            try:
+                subprocess.run(
+                    ["termux-wake-unlock"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
 def _escape_double_quoted_shell_arg(text: str) -> str:
     """Escape a shell snippet for safe embedding inside double quotes (`su -c "..."`)."""
     return (
@@ -1245,7 +1354,7 @@ def install_termux_boot_script(
     ):
         root_mode = False
     else:
-        root_mode = bool(shutil.which("su") or shutil.which("tsu"))
+        root_mode = _has_real_su_or_tsu()
 
     if root_mode and effective_backend is None:
         effective_backend = BackendMode.ROOT.value
@@ -1273,6 +1382,7 @@ def install_termux_boot_script(
         "# Potato Rejoin - Termux:Boot auto-start script (Root & Non-Root)",
         "set -u",
         "",
+        'export HOME="${HOME:-/data/data/com.termux/files/home}"',
         'TERMUX_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"',
         f'export PATH="${{TERMUX_PREFIX}}/bin:{termux_bin}:${{PATH:-/system/bin}}"',
         'export TERM="${TERM:-xterm-256color}"',
@@ -1311,14 +1421,39 @@ def install_termux_boot_script(
         ]
     )
 
+    if root_mode:
+        su_fallback_str = " ".join(_BOOT_SU_FALLBACK_PATHS)
+        lines.extend(
+            [
+                'SU_BIN=""',
+                f'for su_cand in "$(command -v su 2>/dev/null || true)" {su_fallback_str} "$(command -v tsu 2>/dev/null || true)"; do',
+                '    [ -n "$su_cand" ] && [ -x "$su_cand" ] || continue',
+                "    if [ -f \"$su_cand\" ] && { grep -q 'No su program found' \"$su_cand\" 2>/dev/null || grep -q 'No superuser binary' \"$su_cand\" 2>/dev/null; }; then",
+                "        continue",
+                "    fi",
+                '    SU_BIN="$su_cand"',
+                "    break",
+                "done",
+                "_run_as_root() {",
+                '    if [ "$(basename "$SU_BIN")" = "su" ]; then',
+                '        PATH="$(dirname "$SU_BIN"):$PATH" su -c "$1"',
+                "    else",
+                '        "$SU_BIN" -c "$1"',
+                "    fi",
+                "}",
+                "",
+            ]
+        )
+
+    home_export = 'export HOME=\\"${HOME:-/data/data/com.termux/files/home}\\"'
     if explicit_hint:
         inner_cmd = f"{explicit_hint} {run_args_str}"
         if root_mode:
             escaped_inner = _escape_double_quoted_shell_arg(inner_cmd)
             lines.extend(
                 [
-                    "if command -v su >/dev/null 2>&1; then",
-                    f'    su -c "export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin && export TERM=xterm-256color && {escaped_inner}" >>"$LOG_FILE" 2>&1 &',
+                    'if [ -n "$SU_BIN" ]; then',
+                    f'    _run_as_root "{home_export} && export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin && export TERM=xterm-256color && {escaped_inner}" >>"$LOG_FILE" 2>&1 &',
                     "else",
                     '    printf "[WARN] su binary not found; launching directly\\n" >>"$LOG_FILE"',
                     f'    {inner_cmd} >>"$LOG_FILE" 2>&1 &',
@@ -1353,13 +1488,13 @@ def install_termux_boot_script(
             escaped_args = _escape_double_quoted_shell_arg(run_args_str)
             lines.extend(
                 [
-                    "if command -v su >/dev/null 2>&1; then",
+                    'if [ -n "$SU_BIN" ]; then',
                     '    if [ -n "$PY_BIN" ] && [ -n "$BOOT_ENTRY" ]; then',
-                    f'        su -c "export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin:{termux_bin} && export TERM=xterm-256color && \\"$PY_BIN\\" \\"$BOOT_ENTRY\\" {escaped_args}" >>"$LOG_FILE" 2>&1 &',
+                    f'        _run_as_root "{home_export} && export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin:{termux_bin} && export TERM=xterm-256color && \\"$PY_BIN\\" \\"$BOOT_ENTRY\\" {escaped_args}" >>"$LOG_FILE" 2>&1 &',
                     "    elif command -v potato-rejoin >/dev/null 2>&1; then",
-                    f'        su -c "export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin:{termux_bin} && export TERM=xterm-256color && potato-rejoin {escaped_args}" >>"$LOG_FILE" 2>&1 &',
+                    f'        _run_as_root "{home_export} && export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin:{termux_bin} && export TERM=xterm-256color && potato-rejoin {escaped_args}" >>"$LOG_FILE" 2>&1 &',
                     '    elif [ -n "$PY_BIN" ]; then',
-                    f'        su -c "export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin:{termux_bin} && export TERM=xterm-256color && \\"$PY_BIN\\" -m potato_rejoin {escaped_args}" >>"$LOG_FILE" 2>&1 &',
+                    f'        _run_as_root "{home_export} && export PATH=\\$PATH:${{TERMUX_PREFIX}}/bin:{termux_bin} && export TERM=xterm-256color && \\"$PY_BIN\\" -m potato_rejoin {escaped_args}" >>"$LOG_FILE" 2>&1 &',
                     "    else",
                     '        printf "[ERROR] Neither potato-rejoin nor python3 found on PATH=%s\\n" "$PATH" >>"$LOG_FILE"',
                     "        exit 1",
@@ -1426,7 +1561,7 @@ def setup_shizuku_pair_in_termux(
 ) -> dict[str, Any]:
     """Pure-Python Shizuku setup: copies `rish` + `.dex`, strips CR, patches PKG, sets 0755/0400."""
     clean_pkg = str(pkg_id).strip()
-    if not clean_pkg or any(ch.isspace() or ch in ("'", '"', "\x00") for ch in clean_pkg):
+    if not clean_pkg or not _ANDROID_PKG_ID_RE.fullmatch(clean_pkg):
         raise ValueError(f"Invalid Termux pkg_id: {pkg_id!r}")
 
     if bin_dir is not None:
@@ -2103,6 +2238,7 @@ def _handle_run_watchdog(
             loaded_cfg,
             mode_hint="Dùng [12]/[q] Cài nhanh hoặc [5] Quản lý Cookie để bổ sung.",
         )
+        _warn_shared_workspace_require_heartbeat(cli, loaded_cfg)
 
     adb_unavailable_on_termux = bool(
         loaded_cfg is not None
@@ -2135,16 +2271,48 @@ def _handle_run_watchdog(
                 run_mock = True
 
     eff_backend = default_backend
-    if not run_mock and not eff_backend and adb_unavailable_on_termux:
+    if not run_mock and not eff_backend:
         rec_mode = getattr(env_report, "recommended_mode", None) if env_report is not None else None
-        if rec_mode and rec_mode not in (BackendMode.ADB.value, BackendMode.MOCK.value):
-            eff_backend = str(rec_mode)
-            _print(
-                cli,
-                f"[INFO] Config dùng backend 'adb' nhưng Termux không có adb; chuyển sang backend '{eff_backend}'.",
-            )
+        if adb_unavailable_on_termux:
+            if rec_mode and rec_mode not in (BackendMode.ADB.value, BackendMode.MOCK.value):
+                eff_backend = str(rec_mode)
+                _print(
+                    cli,
+                    f"[INFO] Config dùng backend 'adb' nhưng Termux không có adb; chuyển sang backend '{eff_backend}'.",
+                )
+        elif loaded_cfg is not None and loaded_cfg.backend_mode == BackendMode.TERMUX_BASIC:
+            if rec_mode in (BackendMode.ROOT.value, BackendMode.SHIZUKU.value):
+                eff_backend = str(rec_mode)
+                _print(
+                    cli,
+                    f"[INFO] Phát hiện '{eff_backend}' — tự nâng cấp từ 'termux_basic'.",
+                )
+            elif env_report is None:
+                resolved_b, _ = _resolve_menu_backend(
+                    cli,
+                    loaded_cfg,
+                    default_backend,
+                    default_serial,
+                    default_rish,
+                    default_mock,
+                    probe_env=True,
+                )
+                if resolved_b is not None and resolved_b.name.strip().lower() in (
+                    BackendMode.ROOT.value,
+                    BackendMode.SHIZUKU.value,
+                ):
+                    eff_backend = resolved_b.name
+                    _print(
+                        cli,
+                        f"[INFO] Phát hiện '{eff_backend}' — tự nâng cấp từ 'termux_basic'.",
+                    )
 
-    cli._cmd_run(
+    active_backend_name = (
+        eff_backend
+        or (loaded_cfg.backend_mode.value if loaded_cfg is not None else BackendMode.AUTO.value)
+    ).strip().lower()
+    _run_watchdog_with_wakelock(
+        cli,
         argparse.Namespace(
             config=cfg_file,
             check_method=None,
@@ -2157,7 +2325,8 @@ def _handle_run_watchdog(
             backend=eff_backend,
             adb_serial=default_serial,
             rish_path=default_rish,
-        )
+        ),
+        acquire_wakelock=bool(not run_mock and active_backend_name != BackendMode.MOCK.value),
     )
 
 
@@ -3728,12 +3897,11 @@ def _menu_termux_background_and_shortcuts(
         if Path(default_cfg).is_file():
             try:
                 cfg = load_config(default_cfg)
-                if cfg.server.host not in ("", "0.0.0.0", "::"):
-                    host = cfg.server.host
+                host = cfg.server.host
                 port = cfg.server.port
             except (OSError, ValueError):
                 pass
-        url = f"http://{host}:{port}"
+        url = _format_http_endpoint(host, port)
         _print(cli, f"Web Dashboard URL: {url}")
         opened = False
         if shutil.which("termux-open-url"):
@@ -3769,9 +3937,7 @@ def _menu_termux_background_and_shortcuts(
                 cli,
                 f"[WARN] Chưa thấy file cấu hình: {cfg_file} (sẽ vẫn tạo script boot, nhớ Setup trước khi reboot).",
             )
-        auto_root = (default_backend == BackendMode.ROOT.value) or bool(
-            shutil.which("su") or shutil.which("tsu")
-        )
+        auto_root = (default_backend == BackendMode.ROOT.value) or _has_real_su_or_tsu()
         root_ans = _prompt(
             cli,
             "Chạy dưới quyền Root su -c? (y/n) / Run with Root su -c?",
@@ -4050,14 +4216,18 @@ def _wizard_collect_accounts(
         return [], False
 
     _print(cli, f"[INFO] Đang kiểm tra & lưu {len(entries_for_import)} cookie (offline fallback bật)...")
-    verify_results = batch_import_account_entries(
-        entries_for_import,
-        auth_client,
-        out_dir=cookie_out_dir,
-        prefix="acc",
-        include_raw=False,
-        allow_offline_fallback=True,
-    )
+    try:
+        verify_results = batch_import_account_entries(
+            entries_for_import,
+            auth_client,
+            out_dir=cookie_out_dir,
+            prefix="acc",
+            include_raw=False,
+            allow_offline_fallback=True,
+        )
+    except (OSError, BackendUnavailableError, RuntimeError) as exc:
+        _print(cli, f"[WARN] Không thể lưu/kiểm tra cookie: {exc}")
+        return [], False
 
     valid_pairs: list[tuple[dict[str, Any], str]] = []
     for idx, entry in enumerate(verify_results):
@@ -4499,8 +4669,15 @@ def run_quick_setup_wizard(
 
     autoexec_dirs = [str(d["autoexec"]) for d in discovered if d.get("autoexec")]
     if autoexec_dirs:
-        host = "127.0.0.1" if cfg.server.host in ("0.0.0.0", "::", "") else cfg.server.host
-        endpoint = f"http://{host}:{cfg.server.port}"
+        endpoint = _format_http_endpoint(cfg.server.host, cfg.server.port)
+        acc_by_pkg: dict[str, AccountProfile] = {}
+        for acc in cfg.accounts:
+            pkg_key = (acc.package_name or "").strip()
+            if not pkg_key:
+                continue
+            if pkg_key not in acc_by_pkg or acc.enabled:
+                acc_by_pkg[pkg_key] = acc
+        package_accounts = {pkg: acc.id for pkg, acc in acc_by_pkg.items()}
         source_luau = default_bridge_source_path()
         template_arg: Optional[Path] = source_luau if source_luau.is_file() else None
         try:
@@ -4516,6 +4693,7 @@ def run_quick_setup_wizard(
                 black_screen=black_screen,
                 low_gfx=bool(getattr(cfg.optimizer, "lua_low_gfx", False)),
                 custom_script_url=custom_script_url,
+                package_accounts=package_accounts or None,
             )
             for row in deploy_results:
                 mark = "OK" if row.get("ok") else "WARN"
@@ -4783,8 +4961,15 @@ def _parse_shouko_game_input(
     if detected_url is not None:
         d_mode = JoinMode(str(detected_url["join_mode"]))
         if d_mode == JoinMode.SHARE_LINK:
+            share_code = str(detected_url["share_code"])
+            share_type = str(detected_url.get("share_type") or "Server").strip() or "Server"
+            stored_share = (
+                share_code
+                if share_type == "Server"
+                else str(detected_url.get("canonical_url") or text)
+            )
             pid = existing.place_id if (existing and existing.place_id > 0) else 0
-            return JoinMode.SHARE_LINK, pid, None, None, detected_url["share_code"]
+            return JoinMode.SHARE_LINK, pid, None, None, stored_share
         if d_mode == JoinMode.PRIVATE_SERVER_LINK:
             parsed_pid = detected_url.get("place_id")
             pid = int(parsed_pid) if (parsed_pid and int(parsed_pid) > 0) else 0
@@ -5043,28 +5228,46 @@ def _shouko_start_auto_rejoin(
     )
 
     eff_backend = default_backend
-    if (
-        not run_mock
-        and not eff_backend
-        and adb_unavailable_on_termux
-    ):
-        resolved_b, _ = _resolve_menu_backend(
-            cli,
-            cfg,
-            default_backend,
-            default_serial,
-            default_rish,
-            default_mock,
-            probe_env=True,
-        )
-        if resolved_b is not None:
-            eff_backend = resolved_b.name
-            _print(
+    if not run_mock and not eff_backend:
+        if adb_unavailable_on_termux:
+            resolved_b, _ = _resolve_menu_backend(
                 cli,
-                f"[INFO] Config dùng backend 'adb' nhưng Termux không có adb; chuyển sang backend '{eff_backend}'.",
+                cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+                probe_env=True,
             )
+            if resolved_b is not None:
+                eff_backend = resolved_b.name
+                _print(
+                    cli,
+                    f"[INFO] Config dùng backend 'adb' nhưng Termux không có adb; chuyển sang backend '{eff_backend}'.",
+                )
+        elif cfg.backend_mode == BackendMode.TERMUX_BASIC:
+            resolved_b, _ = _resolve_menu_backend(
+                cli,
+                cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+                probe_env=True,
+            )
+            if resolved_b is not None and resolved_b.name.strip().lower() in (
+                BackendMode.ROOT.value,
+                BackendMode.SHIZUKU.value,
+            ):
+                eff_backend = resolved_b.name
+                _print(
+                    cli,
+                    f"[INFO] Phát hiện '{eff_backend}' — tự nâng cấp từ 'termux_basic'.",
+                )
 
-    cli._cmd_run(
+    active_backend_name = (eff_backend or cfg.backend_mode.value).strip().lower()
+    _run_watchdog_with_wakelock(
+        cli,
         argparse.Namespace(
             config=str(cfg_target),
             mock=run_mock,
@@ -5077,7 +5280,8 @@ def _shouko_start_auto_rejoin(
             adb_serial=default_serial,
             rish_path=default_rish,
             check_method=None,
-        )
+        ),
+        acquire_wakelock=bool(not run_mock and active_backend_name != BackendMode.MOCK.value),
     )
 
 
@@ -5109,11 +5313,12 @@ def _shouko_setup_clone_tabs(
         _print(cli, f"[WARN] {backend_err}")
 
     prefixes = list(cfg.package_prefixes) or ["com.roblox", "zam.delt"]
-    packages = (
-        _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
-        if backend_inst is not None
-        else []
-    )
+    packages: list[str] = []
+    if backend_inst is not None:
+        try:
+            packages = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+        except (OSError, BackendUnavailableError, RuntimeError) as exc:
+            _print(cli, f"[WARN] Không quét được danh sách package ({backend_inst.name}): {exc}")
     if not packages:
         for acc in cfg.accounts:
             if acc.package_name not in packages:
@@ -5530,14 +5735,18 @@ def _shouko_login_via_cookie(
         len(entries),
         [a.cookie_env_or_ref for a in cfg.accounts],
     )
-    results = batch_import_account_entries(
-        entries,
-        auth_client,
-        out_dir=cookie_out_dir,
-        prefix=batch_prefix,
-        include_raw=False,
-        allow_offline_fallback=True,
-    )
+    try:
+        results = batch_import_account_entries(
+            entries,
+            auth_client,
+            out_dir=cookie_out_dir,
+            prefix=batch_prefix,
+            include_raw=False,
+            allow_offline_fallback=True,
+        )
+    except (OSError, BackendUnavailableError, RuntimeError) as exc:
+        _print(cli, f"[WARN] Không thể lưu/kiểm tra cookie: {exc}")
+        return
 
     valid_pairs: list[tuple[dict[str, Any], str]] = []
     for idx, row in enumerate(results):
@@ -5572,10 +5781,8 @@ def _shouko_login_via_cookie(
         )
         if existing is not None:
             existing.cookie_env_or_ref = str(row.get("cookie_ref"))
-            if row.get("user_id") is not None:
-                existing.user_id = row.get("user_id")
-            if uname:
-                existing.username = str(uname)
+            existing.user_id = row.get("user_id")
+            existing.username = str(uname) if uname else None
             has_other_enabled = any(
                 a is not existing and a.package_name == pkg and a.enabled
                 for a in cfg.accounts
@@ -6301,10 +6508,14 @@ def _shouko_edit_package_prefix(
         default_mock,
     )
     if backend_inst is not None:
-        found = backend_inst.list_packages(prefix=cfg.package_prefixes)
-        _print(cli, f"Quét ngay / Immediate scan ({backend_inst.name}): {len(found)} package(s)")
-        for pkg in _sort_packages(found):
-            _print(cli, f"  - {pkg} [{_classify_package(pkg)}]")
+        try:
+            found = backend_inst.list_packages(prefix=cfg.package_prefixes)
+        except (OSError, BackendUnavailableError, RuntimeError) as exc:
+            _print(cli, f"[WARN] Quét thử thất bại ({backend_inst.name}): {exc}")
+        else:
+            _print(cli, f"Quét ngay / Immediate scan ({backend_inst.name}): {len(found)} package(s)")
+            for pkg in _sort_packages(found):
+                _print(cli, f"  - {pkg} [{_classify_package(pkg)}]")
     elif backend_err:
         _print(cli, f"[INFO] Bỏ qua quét thử / Scan skipped: {backend_err}")
 
@@ -6984,7 +7195,11 @@ def _run_one_shot_ram_trim(
             if (cfg is not None and cfg.package_prefixes)
             else ["com.roblox", "zam.delt"]
         )
-        pkgs = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+        try:
+            pkgs = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+        except (OSError, BackendUnavailableError, RuntimeError) as exc:
+            _print(cli, _truncate_line(f"[WARN] Quét app xả RAM lỗi ({backend_inst.name}): {exc}", width))
+            pkgs = []
     if not pkgs:
         _print(cli, _truncate_line("[INFO] Chưa có app Roblox/Clone để xả RAM.", width))
         return
@@ -7112,8 +7327,7 @@ def _simple_deploy_bridge_auto(
     else:
         eff_prompt_reconnect = bool(prompt_reconnect_click)
 
-    host = "127.0.0.1" if cfg.server.host in ("0.0.0.0", "::", "") else cfg.server.host
-    endpoint = f"http://{host}:{cfg.server.port}"
+    endpoint = _format_http_endpoint(cfg.server.host, cfg.server.port)
     source_luau = default_bridge_source_path()
     template_arg: Optional[Path] = source_luau if source_luau.is_file() else None
     common_opts: dict[str, Any] = {
@@ -7255,52 +7469,23 @@ def _simple_launch_watchdog(
             "(Display over other apps) để tự mở lại tab từ nền.",
         )
 
-    wake_lock_active = False
-    if (
-        not run_mock
-        and active_backend_name != BackendMode.MOCK.value
-        and shutil.which("termux-wake-lock")
-    ):
-        try:
-            res = subprocess.run(
-                ["termux-wake-lock"],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            wake_lock_active = res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            wake_lock_active = False
-
-    try:
-        cli._cmd_run(
-            argparse.Namespace(
-                config=str(cfg_path),
-                check_method=None,
-                mock=run_mock,
-                once=False,
-                no_tui=False,
-                tui_style="shouko",
-                no_dashboard=False,
-                open_browser=False,
-                backend=eff_backend,
-                adb_serial=default_serial or cfg.adb_serial,
-                rish_path=default_rish or cfg.rish_path,
-            )
-        )
-    finally:
-        if wake_lock_active and shutil.which("termux-wake-unlock"):
-            try:
-                subprocess.run(
-                    ["termux-wake-unlock"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+    _run_watchdog_with_wakelock(
+        cli,
+        argparse.Namespace(
+            config=str(cfg_path),
+            check_method=None,
+            mock=run_mock,
+            once=False,
+            no_tui=False,
+            tui_style="shouko",
+            no_dashboard=False,
+            open_browser=False,
+            backend=eff_backend,
+            adb_serial=default_serial or cfg.adb_serial,
+            rish_path=default_rish or cfg.rish_path,
+        ),
+        acquire_wakelock=bool(not run_mock and active_backend_name != BackendMode.MOCK.value),
+    )
 
 
 def _simple_one_step_setup_and_run(
@@ -7356,7 +7541,11 @@ def _simple_one_step_setup_and_run(
             return
 
     can_root = bool(getattr(backend_inst, "can_access_appdata", False))
-    packages = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+    try:
+        packages = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+    except (OSError, BackendUnavailableError, RuntimeError) as exc:
+        _print(cli, _truncate_line(f"[WARN] Quét app lỗi ({backend_inst.name}): {exc}", width))
+        packages = []
     if not packages and existing_cfg is not None:
         packages = _sort_packages([a.package_name for a in existing_cfg.accounts])
     if not packages:
@@ -7510,15 +7699,19 @@ def _simple_one_step_setup_and_run(
             ck_str = str(pasted_entries[idx]["cookie"])
             hint_name = pasted_entries[idx].get("username_hint")
             ck_file = cookie_out_dir / f"{acc_id}.cookie"
-            _write_text_0600(ck_file, ck_str + "\n")
-            cookie_ref = f"file:{ck_file}"
-            if hint_name and not uname:
-                uname = str(hint_name)
-            if can_root:
-                try:
-                    inject_cookie(pkg, ck_str, backend=backend_inst)
-                except Exception as exc:
-                    _print(cli, _truncate_line(f"  [WARN] Inject {pkg}: {exc}", width))
+            try:
+                _write_text_0600(ck_file, ck_str + "\n")
+            except OSError as exc:
+                _print(cli, _truncate_line(f"  [WARN] Lưu cookie {pkg}: {exc}", width))
+            else:
+                cookie_ref = f"file:{ck_file}"
+                uid = None
+                uname = str(hint_name) if hint_name else None
+                if can_root:
+                    try:
+                        inject_cookie(pkg, ck_str, backend=backend_inst)
+                    except Exception as exc:
+                        _print(cli, _truncate_line(f"  [WARN] Inject {pkg}: {exc}", width))
 
         hb_timeout = (
             max(prev.heartbeat_timeout_sec, default_hb_timeout)
@@ -7600,6 +7793,7 @@ def _simple_one_step_setup_and_run(
         rish_path=default_rish or (existing_cfg.rish_path if existing_cfg else None),
         poll_interval_sec=existing_cfg.poll_interval_sec if existing_cfg else 5.0,
         launch_stagger_sec=launch_stagger,
+        check_foreground=existing_cfg.check_foreground if existing_cfg else True,
         startup_grace_sec=startup_grace,
         check_method=existing_cfg.check_method if existing_cfg else CheckMethod.HYBRID,
         package_prefixes=prefixes,
@@ -7608,6 +7802,7 @@ def _simple_one_step_setup_and_run(
         auto_guard=existing_cfg.auto_guard if existing_cfg else False,
         run_duration_minutes=existing_cfg.run_duration_minutes if existing_cfg else None,
         enable_screen_check=existing_cfg.enable_screen_check if existing_cfg else False,
+        screen_check_tap_reconnect=existing_cfg.screen_check_tap_reconnect if existing_cfg else False,
         accounts=new_accounts,
         optimizer=opt_cfg,
         server=existing_cfg.server if existing_cfg else ServerConfig(host="127.0.0.1", port=8787),
@@ -7790,11 +7985,20 @@ def _simple_doctor(
     )
     if backend_inst is not None:
         prefixes = list(cfg_loaded.package_prefixes) if (cfg_loaded and cfg_loaded.package_prefixes) else ["com.roblox", "zam.delt"]
-        pkgs = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
-        _print(cli, _truncate_line(f"  Clones : {len(pkgs)} app ({backend_inst.name})", width))
-        for pkg in pkgs:
-            _print(cli, _truncate_line(f"    - {pkg} [{_classify_package(pkg)}]", width))
-        execs = discover_executor_paths(backend=backend_inst, packages=pkgs)
+        try:
+            pkgs = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+        except (OSError, BackendUnavailableError, RuntimeError) as exc:
+            _print(cli, _truncate_line(f"  [WARN] Quét clones lỗi ({backend_inst.name}): {exc}", width))
+            pkgs = []
+        else:
+            _print(cli, _truncate_line(f"  Clones : {len(pkgs)} app ({backend_inst.name})", width))
+            for pkg in pkgs:
+                _print(cli, _truncate_line(f"    - {pkg} [{_classify_package(pkg)}]", width))
+        try:
+            execs = discover_executor_paths(backend=backend_inst, packages=pkgs)
+        except (OSError, BackendUnavailableError, RuntimeError) as exc:
+            _print(cli, _truncate_line(f"  [WARN] Quét Autoexec lỗi: {exc}", width))
+            execs = []
         autoexecs = list(dict.fromkeys(str(e["autoexec"]) for e in execs if e.get("autoexec")))
         if autoexecs:
             _print(cli, _truncate_line(f"  Autoexec: {len(autoexecs)} thư mục", width))
@@ -7889,17 +8093,22 @@ def _simple_cookie_and_bridge_menu(
             acc = cfg.accounts[idx]
             ck_str = str(item["cookie"])
             ck_file = ck_dir / f"{acc.id}.cookie"
-            _write_text_0600(ck_file, ck_str + "\n")
+            try:
+                _write_text_0600(ck_file, ck_str + "\n")
+            except OSError as exc:
+                _print(cli, _truncate_line(f"  [WARN] Lưu cookie {acc.package_name}: {exc}", width))
+                continue
             acc.cookie_env_or_ref = f"file:{ck_file}"
-            if item.get("username_hint") and not acc.username:
-                acc.username = str(item["username_hint"])
+            acc.user_id = None
+            hint_name = item.get("username_hint")
+            acc.username = str(hint_name) if hint_name else None
             if can_root and backend_inst is not None:
                 try:
                     inject_cookie(acc.package_name, ck_str, backend=backend_inst)
                 except Exception as exc:
                     _print(cli, _truncate_line(f"  [WARN] Inject {acc.package_name}: {exc}", width))
             applied += 1
-        if _save_config_or_print(cli, cfg, str(cfg_path)) is not None:
+        if applied > 0 and _save_config_or_print(cli, cfg, str(cfg_path)) is not None:
             _print(cli, _truncate_line(f"[OK] Đã gắn {applied} cookie (0600).", width))
         return
     if sub == "4":
@@ -7949,31 +8158,57 @@ def _simple_background_menu(
             return
         tmux_bin = shutil.which("tmux")
         if os.name != "nt" and tmux_bin:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            launch_base = _detect_default_launch_command()
-            if _is_termux_shell_env():
-                launch_base = _normalize_termux_launch_cmd(launch_base)
+            cfg_q = shlex.quote(str(Path(default_cfg).resolve()))
+            log_q = shlex.quote(str(log_path))
             extra = " --mock" if default_mock else (f" --backend {shlex.quote(default_backend)}" if default_backend else "")
             if default_serial:
                 extra += f" --adb-serial {shlex.quote(default_serial)}"
             if default_rish:
                 extra += f" --rish-path {shlex.quote(default_rish)}"
-            inner = (
-                f"{launch_base} run --config {shlex.quote(str(Path(default_cfg).resolve()))}"
-                f"{extra} --no-tui >> {shlex.quote(str(log_path))} 2>&1"
-            )
-            subprocess.run([tmux_bin, "kill-session", "-t", "potato_rejoin"], capture_output=True, check=False)
-            res = subprocess.run(
-                [tmux_bin, "new-session", "-d", "-s", "potato_rejoin", inner],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0:
+            script_path = _find_start_potato_script()
+            if script_path is not None and shutil.which("bash"):
+                inner = (
+                    f"bash {shlex.quote(str(script_path))} --config {cfg_q}"
+                    f" --{extra} --no-tui"
+                )
+            else:
+                launch_base = _detect_default_launch_command()
+                if _is_termux_shell_env():
+                    launch_base = _normalize_termux_launch_cmd(launch_base)
+                run_cmd = f"{launch_base} run --config {cfg_q}{extra} --no-tui"
+                inner = (
+                    "if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock || true; fi; "
+                    "trap 'if command -v termux-wake-unlock >/dev/null 2>&1; then termux-wake-unlock || true; fi; exit 0' INT TERM EXIT; "
+                    "backoff=2; "
+                    "while true; do "
+                    "t0=$(date +%s 2>/dev/null || echo 0); "
+                    f"{run_cmd} >> {log_q} 2>&1; rc=$?; "
+                    '[ "$rc" -eq 0 ] && break; '
+                    "t1=$(date +%s 2>/dev/null || echo 0); "
+                    '[ $((t1 - t0)) -ge 120 ] && backoff=2; '
+                    f'printf "[WARN] Watchdog exited rc=%s; restarting in %ss...\\n" "$rc" "$backoff" >> {log_q}; '
+                    'sleep "$backoff"; '
+                    'backoff=$((backoff * 2)); [ "$backoff" -gt 60 ] && backoff=60; '
+                    "done"
+                )
+            res: Optional[subprocess.CompletedProcess[str]] = None
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run([tmux_bin, "kill-session", "-t", "potato_rejoin"], capture_output=True, check=False)
+                res = subprocess.run(
+                    [tmux_bin, "new-session", "-d", "-s", "potato_rejoin", inner],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                _print(cli, _truncate_line(f"[WARN] tmux lỗi ({exc}), chuyển wake-lock loop.", width))
+            if res is not None and res.returncode == 0:
                 _print(cli, _truncate_line("[OK] Đang chạy nền tmux: potato_rejoin", width))
                 _print(cli, _truncate_line("     Xem trực tiếp: tmux attach -t potato_rejoin", width))
                 return
-            _print(cli, _truncate_line(f"[WARN] tmux lỗi, chuyển wake-lock loop.", width))
+            if res is not None:
+                _print(cli, _truncate_line("[WARN] tmux lỗi, chuyển wake-lock loop.", width))
         run_builtin_wakelock_loop(
             default_cfg,
             cli_mod=cli,
@@ -7995,12 +8230,16 @@ def _simple_background_menu(
     if sub == "3":
         tmux_bin = shutil.which("tmux")
         if os.name != "nt" and tmux_bin:
-            res = subprocess.run(
-                [tmux_bin, "kill-session", "-t", "potato_rejoin"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                res = subprocess.run(
+                    [tmux_bin, "kill-session", "-t", "potato_rejoin"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                _print(cli, _truncate_line(f"[WARN] Không gọi được tmux: {exc}", width))
+                return
             if res.returncode == 0:
                 _print(cli, _truncate_line("[OK] Đã dừng session tmux 'potato_rejoin'.", width))
             else:
@@ -8480,7 +8719,6 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
         color_on = _menu_color_active()
         width = get_responsive_menu_width()
         env_report, magisk_warn, root_confirmed = _get_cached_menu_env(cli, env_cache)
-        magisk_fits_header = bool(magisk_warn and width >= len(f"  [!] {magisk_warn}"))
 
         _print(cli, "")
         for header_line in build_menu_status_header(
@@ -8491,18 +8729,13 @@ def run_termux_menu(args: argparse.Namespace, cli_mod: Any = None) -> int:
             cli_mod=cli,
             use_color=color_on,
             env_report=env_report,
-            include_magisk_warning=magisk_fits_header,
+            include_magisk_warning=True,
             magisk_warning=magisk_warn,
             width=width,
             root_confirmed=root_confirmed,
             config_cache=cfg_cache,
         ):
             _print(cli, header_line)
-        if magisk_warn and not magisk_fits_header:
-            if color_on:
-                _print(cli, f"{_ANSI_BOLD}{_ANSI_YELLOW}  [!] {magisk_warn}{_ANSI_RESET}")
-            else:
-                _print(cli, f"  [!] {magisk_warn}")
         _print_menu_block(
             cli,
             None,

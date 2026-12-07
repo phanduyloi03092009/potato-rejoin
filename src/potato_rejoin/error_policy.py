@@ -23,7 +23,15 @@ _NON_ROBLOX_CODE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _ERROR_CODE_RE = re.compile(
-    r"\b(?:error\s*code|reason(?:\s+received|\s+with\s+reason)?|code)\s*[:=#]?\s*(\d{3,4})\b",
+    r"\b(?:error\s*code|reason(?:\s+received|\s+with\s+reason)?|code|mã\s*lỗi|ma\s*loi)\s*[:=#]?\s*(\d{3,4})\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PERM_BAN_RE = re.compile(
+    r"\b(?:perm(?:anent(?:ly)?)?\s*ban(?:ned)?|permaban(?:ned)?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_TEMP_BAN_RE = re.compile(
+    r"\btemp(?:orary|orarily)?\s+ban(?:ned)?\b",
     re.IGNORECASE,
 )
 _PERMANENT_BAN_RE = re.compile(
@@ -41,7 +49,7 @@ _NEGATED_OR_TEMP_BAN_RE = re.compile(
     r"\b(?:"
     r"not\s+(?:been\s+)?(?:permanently\s+)?banned"
     r"|temp(?:orary|orarily)?\s+ban(?:ned)?"
-    r"|banned\s+for\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
+    r"|banned(?:\s+from\s+(?:this\s+)?(?:game|experience|server|place))?\s+for\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)"
     r"|kicked\s+or\s+banned\s+from\s+an\s+experience"
     r"|(?:will|may|might|can|could|would|should)\s+(?:get\s+(?:you|your\s+account)\s+|be\s+|result\s+in\s+(?:you\s+)?(?:being\s+|getting\s+)?)?(?:permanently\s+)?banned(?:\s+from\s+(?:this\s+)?(?:game|experience|server|place))?"
     r"|(?:avoid|prevent|risk(?:ing)?|before)\s+(?:being\s+|getting\s+|you\s+get\s+)?(?:permanently\s+)?banned(?:\s+from\s+(?:this\s+)?(?:game|experience|server|place))?"
@@ -54,6 +62,8 @@ _NEGATED_OR_TEMP_BAN_RE = re.compile(
 
 def _is_permanent_ban_message(text: str) -> bool:
     if not text or not _PERMANENT_BAN_RE.search(text):
+        return False
+    if _EXPLICIT_TEMP_BAN_RE.search(text) and not _EXPLICIT_PERM_BAN_RE.search(text):
         return False
     cleaned = _NEGATED_OR_TEMP_BAN_RE.sub("", text)
     return bool(_PERMANENT_BAN_RE.search(cleaned))
@@ -499,7 +509,8 @@ class HourlyCircuitBreaker:
             dq = self._prune_locked(account_id, current_now)
             if dq is None or len(dq) < max_rejoins_per_hour:
                 return True, 0.0
-            wait_sec = max(0.0, (dq[0] + self._window_sec) - current_now)
+            release_idx = len(dq) - max_rejoins_per_hour
+            wait_sec = max(0.0, (dq[release_idx] + self._window_sec) - current_now)
             return False, wait_sec
 
     def can_rejoin(

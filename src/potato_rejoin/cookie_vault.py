@@ -15,6 +15,7 @@ import shlex
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from typing import Any, Optional
 
@@ -132,6 +133,25 @@ _REDACTED_PLACEHOLDER_RE = re.compile(r"^<redacted(?:\s+len=\d+)?>$")
 _SELINUX_CONTEXT_RE = re.compile(
     r"^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_,.:-]+$"
 )
+_REMOTE_MISSING_FILE_RE = re.compile(
+    r"(?:no such file|does not exist|enoent)",
+    re.IGNORECASE,
+)
+_ROTATE_LOCKS_GUARD = threading.Lock()
+_ROTATE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_rotate_lock(used_path: Path) -> threading.Lock:
+    try:
+        key = str(used_path.resolve())
+    except OSError:
+        key = os.path.abspath(str(used_path))
+    with _ROTATE_LOCKS_GUARD:
+        lock = _ROTATE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ROTATE_LOCKS[key] = lock
+        return lock
 
 
 def _coerce_sqlite_blob(value: Any) -> bytes:
@@ -235,10 +255,18 @@ def inspect_cookie_sqlite(db_path: str | Path) -> CookieInspectResult:
         if "expires_utc" in cols:
             select_cols += ", expires_utc"
 
+        order_clauses = [
+            "CASE WHEN COALESCE(value, '') != '' THEN 0 ELSE 1 END",
+            "CASE WHEN host_key = ? THEN 0 ELSE 1 END",
+        ]
+        if "last_update_utc" in cols:
+            order_clauses.append("last_update_utc DESC")
+        order_clauses.append("rowid DESC")
+
         row = cur.execute(
             f"SELECT {select_cols} FROM cookies "
             "WHERE host_key IN (?, ?) AND name = ? "
-            "ORDER BY CASE WHEN host_key = ? THEN 0 ELSE 1 END, rowid ASC LIMIT 1",
+            f"ORDER BY {', '.join(order_clauses)} LIMIT 1",
             (ROBLOX_COOKIE_HOST, "roblox.com", ROBLOX_COOKIE_NAME, ROBLOX_COOKIE_HOST),
         ).fetchone()
     finally:
@@ -466,6 +494,12 @@ def inject_cookie_sqlite(
             if "is_persistent" in col_names:
                 assignments.append("is_persistent = ?")
                 params.append(1)
+            if "top_frame_site_key" in col_names:
+                assignments.append("top_frame_site_key = ?")
+                params.append("")
+            if "has_cross_site_ancestor" in col_names:
+                assignments.append("has_cross_site_ancestor = ?")
+                params.append(0)
 
             params.append(keep_rowid)
             cur.execute(
@@ -495,14 +529,33 @@ def inject_cookie_sqlite(
                 "source_scheme",
                 "source_port",
                 "last_update_utc",
+                "has_cross_site_ancestor",
             }
+            creation_us = now_us
+            if "creation_utc" in col_names:
+                while (
+                    cur.execute(
+                        "SELECT 1 FROM cookies WHERE creation_utc = ? LIMIT 1",
+                        (creation_us,),
+                    ).fetchone()
+                    is not None
+                ):
+                    creation_us += 1
             pk_count = sum(1 for row in col_info if row[4])
             for cname, ctype, notnull, dflt_val, is_pk in col_info:
-                if is_pk and pk_count == 1 and (ctype or "").strip().upper() == "INTEGER":
+                if (
+                    is_pk
+                    and pk_count == 1
+                    and (ctype or "").strip().upper() == "INTEGER"
+                    and cname not in must_set
+                ):
                     continue
                 if cname in must_set or (notnull and dflt_val is None):
                     insert_cols.append(cname)
-                    insert_vals.append(_default_value_for_column(cname, ctype, cookie))
+                    if cname == "creation_utc":
+                        insert_vals.append(creation_us)
+                    else:
+                        insert_vals.append(_default_value_for_column(cname, ctype, cookie))
 
             placeholders = ", ".join("?" for _ in insert_cols)
             cur.execute(
@@ -706,16 +759,27 @@ def _resolve_android_owner_spec(backend: Any, pkg: str, remote_path: str) -> str
 
 
 def _resolve_android_selinux_context(backend: Any, remote_path: str) -> str:
-    """Capture original SELinux context (incl. MCS categories) via ``stat -c '%C'``."""
+    """Capture original SELinux context (incl. MCS categories) via ``stat -c '%C'`` or ``ls -Z``."""
+    q_remote = shlex.quote(remote_path)
+    res: Any = None
     try:
-        res = backend.run_shell(f"stat -c '%C' {shlex.quote(remote_path)}")
+        res = backend.run_shell(f"stat -c '%C' {q_remote}")
+    except Exception:
+        res = None
+    if res is not None and not getattr(res, "timed_out", False) and getattr(res, "returncode", 1) == 0:
+        cand = str(getattr(res, "stdout", "") or "").strip()
+        if _SELINUX_CONTEXT_RE.fullmatch(cand):
+            return cand
+    try:
+        ls_res = backend.run_shell(f"ls -Z {q_remote}")
     except Exception:
         return ""
-    if getattr(res, "timed_out", False) or getattr(res, "returncode", 1) != 0:
+    if getattr(ls_res, "timed_out", False) or getattr(ls_res, "returncode", 1) != 0:
         return ""
-    cand = str(getattr(res, "stdout", "") or "").strip()
-    if _SELINUX_CONTEXT_RE.fullmatch(cand):
-        return cand
+    for line in str(getattr(ls_res, "stdout", "") or "").splitlines():
+        for token in line.split():
+            if _SELINUX_CONTEXT_RE.fullmatch(token):
+                return token
     return ""
 
 
@@ -770,7 +834,12 @@ def _pull_remote_optional_bytes(
     if getattr(res, "timed_out", False):
         raise RuntimeError(f"Timed out reading optional remote file {remote_path}")
     if getattr(res, "returncode", 1) != 0:
-        return None
+        stderr_text = str(getattr(res, "stderr", "") or "").strip()
+        if not stderr_text or _REMOTE_MISSING_FILE_RE.search(stderr_text):
+            return None
+        raise RuntimeError(
+            f"Failed reading optional remote file {remote_path}: {stderr_text}"
+        )
     raw_b64 = (getattr(res, "stdout", "") or "").strip()
     if not raw_b64:
         return None
@@ -873,18 +942,25 @@ def _run_android_cookie_sqlite_op(
                 backend.run_shell(f"rm -f {' '.join(stale_targets)}", timeout=10.0)
             except Exception:
                 pass
+            sidecar_errors: list[str] = []
             if has_wal:
-                backend.run_shell(
+                wal_rest = backend.run_shell(
                     f"test -f {shlex.quote(backup_remote + '-wal')} && "
-                    f"cp -p {shlex.quote(backup_remote + '-wal')} {shlex.quote(remote_path + '-wal')} || true",
+                    f"cp -p {shlex.quote(backup_remote + '-wal')} {shlex.quote(remote_path + '-wal')}",
                     timeout=10.0,
                 )
+                if getattr(wal_rest, "timed_out", False) or getattr(wal_rest, "returncode", 1) != 0:
+                    wal_err = str(getattr(wal_rest, "stderr", "") or "").strip() or "restore failed"
+                    sidecar_errors.append(f"-wal: {wal_err}")
             if has_journal:
-                backend.run_shell(
+                jrn_rest = backend.run_shell(
                     f"test -f {shlex.quote(backup_remote + '-journal')} && "
-                    f"cp -p {shlex.quote(backup_remote + '-journal')} {shlex.quote(remote_path + '-journal')} || true",
+                    f"cp -p {shlex.quote(backup_remote + '-journal')} {shlex.quote(remote_path + '-journal')}",
                     timeout=10.0,
                 )
+                if getattr(jrn_rest, "timed_out", False) or getattr(jrn_rest, "returncode", 1) != 0:
+                    jrn_err = str(getattr(jrn_rest, "stderr", "") or "").strip() or "restore failed"
+                    sidecar_errors.append(f"-journal: {jrn_err}")
             restore_targets = [remote_path]
             if has_wal:
                 restore_targets.append(f"{remote_path}-wal")
@@ -900,6 +976,11 @@ def _run_android_cookie_sqlite_op(
                     )
                 except Exception:
                     pass
+            if sidecar_errors:
+                return (
+                    f" (partial restore from {backup_remote}; "
+                    f"sidecar restore failed: {'; '.join(sidecar_errors)})"
+                )
             return f" (restored from {backup_remote})"
         except Exception as restore_exc:
             return f" (backup restore failed: {restore_exc})"
@@ -966,6 +1047,8 @@ def _run_android_cookie_sqlite_op(
                 updated_bytes = b""
                 tmp_remote = f"{remote_path}.tmp.{_timestamp_tag()}"
                 q_tmp = shlex.quote(tmp_remote)
+                dec_remote = f"{tmp_remote}.dec"
+                q_dec = shlex.quote(dec_remote)
 
                 # Stream base64 in safe chunks via shell to avoid ARG_MAX limits on Android.
                 chunk_size = 16384
@@ -979,30 +1062,72 @@ def _run_android_cookie_sqlite_op(
                         chunk = encoded_payload[offset : offset + chunk_size]
                         app_res = backend.run_shell(f"printf '%s' {shlex.quote(chunk)} >> {q_tmp}")
                         if getattr(app_res, "timed_out", False) or app_res.returncode != 0:
-                            backend.run_shell(f"rm -f {q_tmp}")
-                            tmp_pending = False
                             raise RuntimeError(
                                 f"Failed streaming cookie DB chunk to device: {app_res.stderr}"
                             )
                     encoded_payload = ""
 
-                    decode_res = backend.run_shell(
-                        f"base64 -d {q_tmp} > {q_remote} && rm -f {q_tmp}",
-                        timeout=20.0,
-                    )
+                    try:
+                        decode_res = backend.run_shell(
+                            f"base64 -d {q_tmp} > {q_dec} && rm -f {q_tmp}",
+                            timeout=20.0,
+                        )
+                    except Exception as exc:
+                        restore_note = _restore_remote_from_backup()
+                        raise RuntimeError(
+                            f"Failed decoding updated cookie DB on device: {exc}{restore_note}"
+                        ) from exc
+
                     if getattr(decode_res, "timed_out", False) or decode_res.returncode != 0:
-                        backend.run_shell(f"rm -f {q_tmp}")
-                        tmp_pending = False
                         restore_note = _restore_remote_from_backup()
                         raise RuntimeError(
                             f"Failed decoding updated cookie DB on device: "
                             f"{decode_res.stderr}{restore_note}"
                         )
-                    tmp_pending = False
+
+                    try:
+                        mv_res = backend.run_shell(
+                            f"mv -f {q_dec} {q_remote}",
+                            timeout=15.0,
+                        )
+                    except Exception as exc:
+                        restore_note = _restore_remote_from_backup()
+                        raise RuntimeError(
+                            f"Failed installing decoded cookie DB on device: {exc}{restore_note}"
+                        ) from exc
+
+                    if getattr(mv_res, "timed_out", False) or getattr(mv_res, "returncode", 1) != 0:
+                        restore_note = _restore_remote_from_backup()
+                        raise RuntimeError(
+                            f"Failed installing decoded cookie DB on device: "
+                            f"{getattr(mv_res, 'stderr', '')}{restore_note}"
+                        )
+
+                    # Compatibility fallback for mock/stub shell handlers that treat `mv -f` as a no-op.
+                    dec_check = backend.run_shell(f"test -f {q_dec} && echo FOUND")
+                    if getattr(dec_check, "returncode", 1) == 0:
+                        try:
+                            cp_res = backend.run_shell(f"cp -p {q_dec} {q_remote}", timeout=15.0)
+                        except Exception as exc:
+                            restore_note = _restore_remote_from_backup()
+                            raise RuntimeError(
+                                f"Failed installing decoded cookie DB on device: {exc}{restore_note}"
+                            ) from exc
+                        if (
+                            getattr(cp_res, "timed_out", False)
+                            or getattr(cp_res, "returncode", 1) != 0
+                        ):
+                            restore_note = _restore_remote_from_backup()
+                            raise RuntimeError(
+                                f"Failed installing decoded cookie DB on device: "
+                                f"{getattr(cp_res, 'stderr', '')}{restore_note}"
+                            )
+                    else:
+                        tmp_pending = False
                 finally:
                     if tmp_pending:
                         try:
-                            backend.run_shell(f"rm -f {q_tmp}")
+                            backend.run_shell(f"rm -f {q_tmp} {q_dec}")
                         except Exception:
                             pass
 
@@ -1287,9 +1412,17 @@ def hash_cookie_token(cookie: str) -> str:
 
 def _write_cookie_file_0600(path: Path, cookie: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(path), flags, 0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
     try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
         try:
             handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         except Exception:
@@ -1299,11 +1432,13 @@ def _write_cookie_file_0600(path: Path, cookie: str) -> None:
             handle.write(cookie + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-    finally:
+        os.replace(tmp_path, path)
+    except Exception:
         try:
-            os.chmod(path, 0o600)
+            tmp_path.unlink()
         except OSError:
             pass
+        raise
 
 
 def _load_used_cookie_hashes(used_path: Path) -> set[str]:
@@ -1512,21 +1647,19 @@ def parse_account_entry_line(raw_line: str) -> tuple[str, Optional[str]]:
     if not head.endswith((":", "|")):
         raise ValueError("Invalid account/cookie entry separator")
 
-    delim = head[-1]
     meta = head[:-1]
-    if delim == "|":
-        if "|" in meta:
-            tk = meta.split("|", 1)[0]
-        elif ":" in meta:
-            tk = meta.split(":", 1)[0]
-        else:
-            tk = meta
-    elif ":" in meta:
-        tk = meta.split(":", 1)[0]
-    elif "|" in meta:
-        tk = meta.split("|", 1)[0]
+    meta_lstrip = meta.lstrip()
+    if meta_lstrip.startswith(('"', "'")):
+        quote_ch = meta_lstrip[0]
+        close_idx = meta_lstrip.find(quote_ch, 1)
+        if close_idx < 0:
+            raise ValueError("Unmatched quote in account/cookie entry")
+        after_quote = meta_lstrip[close_idx + 1 :].lstrip()
+        if after_quote and after_quote[0] not in (":", "|"):
+            raise ValueError("Unmatched quote in account/cookie entry")
+        tk = meta_lstrip[: close_idx + 1]
     else:
-        tk = meta
+        tk = re.split(r"[:|]", meta, maxsplit=1)[0]
 
     tk_clean = _strip_matching_outer_quotes(tk)
     if tk_clean and (tk_clean[0] in ('"', "'") or tk_clean[-1] in ('"', "'")):
@@ -2070,70 +2203,72 @@ def rotate_backup_cookie(
         if exhausted_log_path is not None
         else Path(f"{pool_path}.used")
     )
-    used_hashes = _load_used_cookie_hashes(used_path)
 
-    candidates = [
-        (cookie, digest)
-        for cookie, digest in unique_pool
-        if digest not in exclude_hash_set and digest not in used_hashes
-    ]
+    with _get_rotate_lock(used_path):
+        used_hashes = _load_used_cookie_hashes(used_path)
 
-    invalid_401_hashes: list[str] = []
-    transient_error_count = 0
-    chosen: Optional[str] = None
-    chosen_hash: Optional[str] = None
-    user_info: Any = None
+        candidates = [
+            (cookie, digest)
+            for cookie, digest in unique_pool
+            if digest not in exclude_hash_set and digest not in used_hashes
+        ]
 
-    for cand, cand_hash in candidates:
-        if validate_auth and auth_client is not None:
-            try:
-                user_info = auth_client.check_cookie_authenticated(cand)
-            except Exception as exc:
-                is_unauthorized = (
-                    isinstance(exc, AuthInvalidError)
-                    or getattr(exc, "status_code", None) == 401
-                )
-                if is_unauthorized:
-                    invalid_401_hashes.append(cand_hash)
+        invalid_401_hashes: list[str] = []
+        transient_error_count = 0
+        chosen: Optional[str] = None
+        chosen_hash: Optional[str] = None
+        user_info: Any = None
+
+        for cand, cand_hash in candidates:
+            if validate_auth and auth_client is not None:
+                try:
+                    user_info = auth_client.check_cookie_authenticated(cand)
+                except Exception as exc:
+                    is_unauthorized = (
+                        isinstance(exc, AuthInvalidError)
+                        or getattr(exc, "status_code", None) == 401
+                    )
+                    if is_unauthorized:
+                        invalid_401_hashes.append(cand_hash)
+                        continue
+                    transient_error_count += 1
                     continue
-                transient_error_count += 1
-                continue
 
-        chosen = cand
-        chosen_hash = cand_hash
-        break
+            chosen = cand
+            chosen_hash = cand_hash
+            break
 
-    if chosen is None or chosen_hash is None:
-        if invalid_401_hashes:
-            _append_used_cookie_hashes_0600(
-                used_path,
-                invalid_401_hashes,
-                existing_hashes=used_hashes,
+        if chosen is None or chosen_hash is None:
+            if invalid_401_hashes:
+                _append_used_cookie_hashes_0600(
+                    used_path,
+                    invalid_401_hashes,
+                    existing_hashes=used_hashes,
+                )
+            skipped_count = len(unique_pool) - len(candidates)
+            raise NoValidBackupCookieError(
+                f"No valid backup cookie available in {pool_path} "
+                f"(pool={len(unique_pool)}, skipped={skipped_count}, "
+                f"unauthorized={len(invalid_401_hashes)}, transient_errors={transient_error_count})"
             )
-        skipped_count = len(unique_pool) - len(candidates)
-        raise NoValidBackupCookieError(
-            f"No valid backup cookie available in {pool_path} "
-            f"(pool={len(unique_pool)}, skipped={skipped_count}, "
-            f"unauthorized={len(invalid_401_hashes)}, transient_errors={transient_error_count})"
+
+        cookie_file_str: Optional[str] = None
+        cookie_ref: Optional[str] = None
+        if out_cookie_file is not None:
+            out_path = Path(out_cookie_file)
+            _write_cookie_file_0600(out_path, chosen)
+            cookie_file_str = str(out_path)
+            cookie_ref = f"file:{out_path}"
+
+        hashes_to_record = exclude_hashes_ordered + invalid_401_hashes + [chosen_hash]
+        _append_used_cookie_hashes_0600(
+            used_path,
+            hashes_to_record,
+            existing_hashes=used_hashes,
         )
 
-    cookie_file_str: Optional[str] = None
-    cookie_ref: Optional[str] = None
-    if out_cookie_file is not None:
-        out_path = Path(out_cookie_file)
-        _write_cookie_file_0600(out_path, chosen)
-        cookie_file_str = str(out_path)
-        cookie_ref = f"file:{out_path}"
-
-    hashes_to_record = exclude_hashes_ordered + invalid_401_hashes + [chosen_hash]
-    _append_used_cookie_hashes_0600(
-        used_path,
-        hashes_to_record,
-        existing_hashes=used_hashes,
-    )
-
-    final_used = used_hashes | set(hashes_to_record)
-    remaining_candidates = sum(1 for _, digest in unique_pool if digest not in final_used)
+        final_used = used_hashes | set(hashes_to_record)
+        remaining_candidates = sum(1 for _, digest in unique_pool if digest not in final_used)
 
     user_id, username, display_name = _parse_auth_user_info(user_info)
 
@@ -2356,6 +2491,16 @@ def fix_login_cookie(
             owner_spec,
             selinux_context=selinux_context,
         )
+        for suffix in _SQLITE_SIDECAR_SUFFIXES:
+            sidecar_path = f"{target_path}{suffix}"
+            chk = backend.run_shell(f"test -e {shlex.quote(sidecar_path)} && echo YES")
+            if "YES" in str(getattr(chk, "stdout", "") or ""):
+                _apply_android_cookie_permissions(
+                    backend,
+                    sidecar_path,
+                    owner_spec,
+                    selinux_context=selinux_context,
+                )
         return True
 
     try:

@@ -325,7 +325,8 @@ def send_trim_memory(
             detail="requires Root/Shizuku/ADB",
             returncode=1,
         )
-    cmd = f"am send-trim-memory {pkg} {safe_level}"
+    wire_level = "HIDDEN" if safe_level == "UI_HIDDEN" else safe_level
+    cmd = f"am send-trim-memory {pkg} {wire_level}"
     res = backend.run_shell(cmd)
     base_ok = _step_ok(res)
     ok = base_ok and not _has_am_error_output(res)
@@ -491,13 +492,13 @@ def _find_local_termux_bin(cmd_name: str) -> Optional[str]:
 def _run_termux_wakelock_cmd(backend: Any, cmd_name: str):
     """Run `termux-wake-lock`/`termux-wake-unlock` directly under Termux UID when local.
 
-    Preserves `backend.run_shell(...)` for `MockBackend`, remote `AdbBackend`, non-Termux
-    environments, and custom test doubles, falling back to `backend.run_shell` if missing.
+    Preserves `backend.run_shell(...)` for `MockBackend`, remote PC `AdbBackend` (non-Termux),
+    and custom test doubles, falling back to `backend.run_shell` if missing.
     """
-    from .backends import RootBackend, ShizukuBackend, TermuxNonRootBackend, _exec_argv
+    from .backends import AdbBackend, RootBackend, ShizukuBackend, TermuxNonRootBackend, _exec_argv
 
     if (
-        isinstance(backend, (RootBackend, ShizukuBackend, TermuxNonRootBackend))
+        isinstance(backend, (AdbBackend, RootBackend, ShizukuBackend, TermuxNonRootBackend))
         and _is_local_termux_env()
     ):
         local_bin = _find_local_termux_bin(cmd_name)
@@ -550,14 +551,16 @@ def set_freeform_multi_window(
         f"settings put global force_resizable_activities {val}",
     )
     results = [backend.run_shell(cmd) for cmd in cmds]
-    failed = [r for r in results if getattr(r, "timed_out", False) or r.returncode != 0]
+    failed = [r for r in results if not _step_ok(r) or _has_am_error_output(r)]
     if failed:
         first = failed[0]
+        base_ok = _step_ok(first)
+        rc = getattr(first, "returncode", 1) if not base_ok else 1
         return OptimizationStepResult(
             step="freeform_multi_window",
             ok=False,
-            detail=first.stderr.strip() or first.stdout.strip() or f"failed setting freeform={val}",
-            returncode=first.returncode,
+            detail=_step_detail(first, f"failed setting freeform={val}", ok=False),
+            returncode=rc,
         )
 
     return OptimizationStepResult(
@@ -690,16 +693,19 @@ def deploy_allowlisted_fflags(
             target = client_app_settings_paths(pkg)["root_appdata"]
             safe_pkg = validate_package_name(pkg)
             parent = target.rsplit("/", 1)[0]
+            exe_dir = parent.rsplit("/", 1)[0]
             app_dir = f"/data/data/{safe_pkg}"
+            q_exe = shlex.quote(exe_dir)
             q_parent = shlex.quote(parent)
             q_target = shlex.quote(target)
             q_app = shlex.quote(app_dir)
             cmd = (
                 f"mkdir -p {q_parent} && printf '%s' {q_payload} > {q_target} "
-                f"&& chmod 755 {q_parent} && chmod 644 {q_target}; "
+                f"&& chmod 755 {q_exe} {q_parent} && chmod 644 {q_target}; "
                 f"rc=$?; if [ \"$rc\" = 0 ]; then "
                 f"_owner=$(stat -c '%u:%g' {q_app} 2>/dev/null || true); "
-                f"[ -n \"$_owner\" ] && chown \"$_owner\" {q_parent} {q_target} 2>/dev/null || true; "
+                f"[ -n \"$_owner\" ] && chown \"$_owner\" {q_exe} {q_parent} {q_target} 2>/dev/null || true; "
+                f"command -v restorecon >/dev/null 2>&1 && restorecon {q_exe} {q_parent} {q_target} 2>/dev/null || true; "
                 f"fi; exit $rc"
             )
             res = backend.run_shell(cmd)

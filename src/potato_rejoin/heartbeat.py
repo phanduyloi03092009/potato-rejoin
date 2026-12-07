@@ -68,6 +68,14 @@ def _is_scoped_workspace_path(workspace: str, package_name: str) -> bool:
     return f"/android/data/{package_name.strip().lower()}/" in norm
 
 
+def _normalize_workspace_key(workspace: Optional[str]) -> Optional[str]:
+    raw = (workspace or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    stripped = raw.rstrip("/")
+    return stripped or "/"
+
+
 def _is_mock_backend(backend: Any) -> bool:
     return hasattr(backend, "_files")
 
@@ -643,6 +651,38 @@ class HeartbeatStore:
             return True
         return existing_owner not in self._enabled_accounts
 
+    def _migrate_bucket_locked(self, old_key: str, account_id: str) -> None:
+        if not old_key or old_key == account_id or old_key in self._registered_accounts:
+            return
+        old_bucket = self._buckets.pop(old_key, None)
+        if old_bucket is None:
+            return
+        target = self._get_or_create_bucket(account_id)
+        if old_bucket.latest_http is not None:
+            if not old_bucket.latest_http.account_id:
+                old_bucket.latest_http.account_id = account_id
+            if target.latest_http is None or _heartbeat_sort_key(
+                old_bucket.latest_http
+            ) >= _heartbeat_sort_key(target.latest_http):
+                target.latest_http = old_bucket.latest_http
+        if old_bucket.latest_file is not None:
+            if not old_bucket.latest_file.account_id:
+                old_bucket.latest_file.account_id = account_id
+            if target.latest_file is None or _heartbeat_sort_key(
+                old_bucket.latest_file
+            ) >= _heartbeat_sort_key(target.latest_file):
+                target.latest_file = old_bucket.latest_file
+        for ev in old_bucket.pending_events:
+            if not ev.account_id:
+                ev.account_id = account_id
+            target.pending_events.append(ev)
+        existing_recent = {id(e) for e in target.recent_events}
+        for ev in old_bucket.recent_events:
+            if not ev.account_id:
+                ev.account_id = account_id
+            if id(ev) not in existing_recent:
+                target.recent_events.append(ev)
+
     def register_account(self, account: AccountProfile) -> None:
         """Register an ``AccountProfile`` so package/userId/username map to its ``account.id``."""
         with self._lock:
@@ -651,10 +691,19 @@ class HeartbeatStore:
                 self._enabled_accounts.add(account.id)
             else:
                 self._enabled_accounts.discard(account.id)
-            ws_norm = (account.executor_workspace or "").strip() or None
+            ws_norm = _normalize_workspace_key(account.executor_workspace)
             self._account_workspaces[account.id] = ws_norm
+            valid_uid = (
+                int(account.user_id)
+                if (
+                    account.user_id is not None
+                    and not isinstance(account.user_id, bool)
+                    and account.user_id > 0
+                )
+                else None
+            )
             self._account_has_identity[account.id] = bool(
-                (account.user_id is not None and account.user_id > 0)
+                valid_uid is not None
                 or (account.username and account.username.strip())
             )
             self._get_or_create_bucket(account.id)
@@ -662,14 +711,16 @@ class HeartbeatStore:
                 self._pkg_to_account.get(account.package_name), account
             ):
                 self._pkg_to_account[account.package_name] = account.id
-            if account.user_id is not None and account.user_id > 0:
-                uid = int(account.user_id)
-                if self._should_claim_mapping(self._uid_to_account.get(uid), account):
-                    self._uid_to_account[uid] = account.id
+                self._migrate_bucket_locked(account.package_name, account.id)
+            if valid_uid is not None:
+                if self._should_claim_mapping(self._uid_to_account.get(valid_uid), account):
+                    self._uid_to_account[valid_uid] = account.id
+                    self._migrate_bucket_locked(f"user:{valid_uid}", account.id)
             if account.username and account.username.strip():
                 uname = account.username.strip().lower()
                 if self._should_claim_mapping(self._uname_to_account.get(uname), account):
                     self._uname_to_account[uname] = account.id
+                    self._migrate_bucket_locked(f"username:{uname}", account.id)
 
     def register_accounts(self, accounts: Sequence[AccountProfile]) -> None:
         """Register multiple ``AccountProfile`` instances."""
@@ -688,7 +739,11 @@ class HeartbeatStore:
         with self._lock:
             if account_id not in self._registered_accounts:
                 return False
-            uid_int = int(user_id) if (user_id is not None and user_id > 0) else None
+            uid_int = (
+                int(user_id)
+                if (user_id is not None and not isinstance(user_id, bool) and user_id > 0)
+                else None
+            )
             uname_clean = username.strip().lower() if (username and username.strip()) else None
             if uid_int is None and uname_clean is None:
                 return False
@@ -719,37 +774,9 @@ class HeartbeatStore:
                 migrate_keys.append(f"username:{uname_clean}")
             self._account_has_identity[account_id] = True
 
-            target = self._get_or_create_bucket(account_id)
+            self._get_or_create_bucket(account_id)
             for old_key in migrate_keys:
-                if old_key == account_id or old_key in self._registered_accounts:
-                    continue
-                old_bucket = self._buckets.pop(old_key, None)
-                if old_bucket is None:
-                    continue
-                if old_bucket.latest_http is not None:
-                    if not old_bucket.latest_http.account_id:
-                        old_bucket.latest_http.account_id = account_id
-                    if target.latest_http is None or _heartbeat_sort_key(
-                        old_bucket.latest_http
-                    ) >= _heartbeat_sort_key(target.latest_http):
-                        target.latest_http = old_bucket.latest_http
-                if old_bucket.latest_file is not None:
-                    if not old_bucket.latest_file.account_id:
-                        old_bucket.latest_file.account_id = account_id
-                    if target.latest_file is None or _heartbeat_sort_key(
-                        old_bucket.latest_file
-                    ) >= _heartbeat_sort_key(target.latest_file):
-                        target.latest_file = old_bucket.latest_file
-                for ev in old_bucket.pending_events:
-                    if not ev.account_id:
-                        ev.account_id = account_id
-                    target.pending_events.append(ev)
-                existing_recent = {id(e) for e in target.recent_events}
-                for ev in old_bucket.recent_events:
-                    if not ev.account_id:
-                        ev.account_id = account_id
-                    if id(ev) not in existing_recent:
-                        target.recent_events.append(ev)
+                self._migrate_bucket_locked(old_key, account_id)
             return True
 
     def get_unmatched_heartbeats(self) -> list[tuple[str, HeartbeatPayload]]:
@@ -921,10 +948,14 @@ class HeartbeatStore:
     ) -> str:
         """Record an immediate Lua or watchdog ``DetectionEvent``."""
         with self._lock:
-            if event.timestamp <= 0.0:
+            try:
+                ev_ts = float(event.timestamp)
+            except (TypeError, ValueError):
+                ev_ts = float("nan")
+            if not math.isfinite(ev_ts) or ev_ts <= 0.0:
                 event.timestamp = time.time()
-            elif math.isfinite(float(event.timestamp)) and float(event.timestamp) > 1e11:
-                event.timestamp = float(_normalize_epoch_seconds(float(event.timestamp)) or time.time())
+            elif ev_ts > 1e11:
+                event.timestamp = float(_normalize_epoch_seconds(ev_ts) or time.time())
             details = event.details if isinstance(event.details, Mapping) else {}
             username = details.get("username")
             uid_int = _coerce_event_user_id(details)
@@ -1134,9 +1165,9 @@ class HeartbeatStore:
                     file_read_error = read_res.error
 
             valid_payloads.sort(key=_heartbeat_sort_key)
-            ws_norm = account.executor_workspace.strip()
+            ws_norm = _normalize_workspace_key(account.executor_workspace)
             acc_uname_lower = (account.username or "").strip().lower()
-            is_scoped = _is_scoped_workspace_path(ws_norm, account.package_name)
+            is_scoped = _is_scoped_workspace_path(ws_norm or "", account.package_name)
             with self._lock:
                 sole_registered = (
                     len(self._registered_accounts) == 0

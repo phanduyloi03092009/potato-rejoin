@@ -30,7 +30,7 @@ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
 _MAX_POLL_BACKOFF_SEC = 60.0
 _MAX_AUTH_POLL_BACKOFF_SEC = 300.0
-_ROBLOX_COOKIE_RE = re.compile(r"_\|WARNING:-DO-NOT-SHARE-THIS\.\|_[^\s\"';]+")
+_ROBLOX_COOKIE_RE = re.compile(r"_\|WARNING:-DO-NOT-SHARE-THIS\.[^\s\"';]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s\"'?#]+/)[^\s\"'?#]+", re.IGNORECASE)
 
 
@@ -192,9 +192,12 @@ def _fmt_optional_float(val: Any, suffix: str = "", precision: int = 1) -> str:
     if val is None or isinstance(val, bool):
         return "-"
     try:
-        return f"{float(val):.{precision}f}{suffix}"
+        num = float(val)
     except (TypeError, ValueError):
         return "-"
+    if not math.isfinite(num):
+        return "-"
+    return f"{num:.{precision}f}{suffix}"
 
 
 class DiscordBotController:
@@ -388,12 +391,25 @@ class DiscordBotController:
                             body=_scrub_bot_secrets(raw_text[:250], self._bot_token),
                         ) from exc
             except urllib.error.HTTPError as err:
+                err_headers: dict[str, str] = {}
+                err_body = ""
+                status_code = int(err.code) if err.code is not None else 0
                 try:
                     err_headers = {k: v for k, v in err.headers.items()} if err.headers else {}
-                    err_body = err.read(_MAX_ERROR_BYTES).decode("utf-8", errors="replace")
-                    status_code = int(err.code)
+                    try:
+                        raw_err = err.read(_MAX_ERROR_BYTES)
+                        err_body = (
+                            raw_err.decode("utf-8", errors="replace")
+                            if isinstance(raw_err, (bytes, bytearray))
+                            else str(raw_err or "")
+                        )
+                    except (http.client.HTTPException, TimeoutError, OSError):
+                        err_body = ""
                 finally:
-                    err.close()
+                    try:
+                        err.close()
+                    except Exception:
+                        pass
 
                 safe_err_body = _scrub_bot_secrets(err_body[:250], self._bot_token)
                 if status_code == 429:
@@ -536,7 +552,11 @@ class DiscordBotController:
                         if pkg and cleaned == pkg:
                             return None, pkg
             except Exception as exc:
-                LOGGER.debug("status_provider lookup failed while resolving target %r: %s", cleaned, exc)
+                LOGGER.debug(
+                    "status_provider lookup failed while resolving target %r: %s",
+                    cleaned,
+                    _scrub_bot_secrets(str(exc), self._bot_token),
+                )
 
         if _looks_like_package_name(cleaned):
             return None, cleaned
@@ -976,12 +996,17 @@ class DiscordBotController:
             if not background:
                 self._foreground_running = True
             else:
-                self._thread = threading.Thread(
+                thread = threading.Thread(
                     target=self._run_loop,
                     name="potato-discord-bot",
                     daemon=True,
                 )
-                self._thread.start()
+                self._thread = thread
+                try:
+                    thread.start()
+                except Exception:
+                    self._thread = None
+                    raise
                 return
 
         try:

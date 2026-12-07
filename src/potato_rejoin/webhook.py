@@ -24,7 +24,11 @@ LOGGER = logging.getLogger(__name__)
 _MAX_RESPONSE_BYTES = 64 * 1024
 _MAX_RETRY_AFTER_SEC = 300.0
 _WEBHOOK_TOKEN_PATH_RE = re.compile(r"(/webhooks/[^/\s\"'?#]+/)[^\s\"'?#]+", re.IGNORECASE)
-_ROBLOX_COOKIE_RE = re.compile(r"_\|WARNING:-DO-NOT-SHARE-THIS\.\|_[^\s\"';]+")
+_WEBHOOK_URL_USERINFO_RE = re.compile(
+    r"(https?://)[^\s/@\"'<>]+@([^\s\"'<>]*/webhooks/[^/\s\"'?#]+/)[^\s\"'?#]+",
+    re.IGNORECASE,
+)
+_ROBLOX_COOKIE_RE = re.compile(r"_\|WARNING:-DO-NOT-SHARE-THIS\.[^\s\"';]+")
 
 COLOR_INFO = 0x5865F2
 COLOR_SUCCESS = 0x2ECC71
@@ -68,8 +72,24 @@ def _is_valid_http_url(url: Optional[str]) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc) and bool(host)
 
 
+def _mask_webhook_url_for_scrub(raw_url: str) -> str:
+    masked = _WEBHOOK_TOKEN_PATH_RE.sub(r"\1***", raw_url)
+    if masked == raw_url:
+        return "<webhook-url>"
+    try:
+        parts = urllib.parse.urlsplit(masked)
+    except ValueError:
+        return "<webhook-url>"
+    if parts.scheme and parts.netloc and "@" in parts.netloc:
+        clean_netloc = parts.netloc.rsplit("@", 1)[1]
+        masked = urllib.parse.urlunsplit(
+            (parts.scheme, clean_netloc, parts.path, parts.query, parts.fragment)
+        )
+    return masked
+
+
 def _scrub_webhook_secrets(text: str, target_url: Optional[str] = None) -> str:
-    """Redact webhook URLs/tokens and raw `.ROBLOSECURITY` cookies from logs and errors."""
+    """Redact webhook URLs/tokens, URL userinfo, and raw `.ROBLOSECURITY` cookies from logs and errors."""
     if not text:
         return text
     cleaned = text
@@ -78,13 +98,19 @@ def _scrub_webhook_secrets(text: str, target_url: Optional[str] = None) -> str:
         stripped = raw.strip()
         for candidate in (raw, stripped):
             if candidate:
-                masked = _WEBHOOK_TOKEN_PATH_RE.sub(r"\1***", candidate)
-                if masked == candidate:
-                    masked = "<webhook-url>"
+                masked = _mask_webhook_url_for_scrub(candidate)
                 cleaned = cleaned.replace(candidate, masked)
                 escaped = repr(candidate)[1:-1]
                 if escaped and escaped != candidate:
                     cleaned = cleaned.replace(escaped, "<webhook-url>")
+        try:
+            parsed_target = urllib.parse.urlsplit(stripped)
+        except ValueError:
+            parsed_target = None
+        if parsed_target is not None and "@" in parsed_target.netloc:
+            userinfo = parsed_target.netloc.rsplit("@", 1)[0]
+            if userinfo:
+                cleaned = cleaned.replace(f"{userinfo}@", "")
         lower_s = stripped.lower()
         marker = "/webhooks/"
         idx = lower_s.find(marker)
@@ -98,6 +124,7 @@ def _scrub_webhook_secrets(text: str, target_url: Optional[str] = None) -> str:
                     esc_tok = repr(tok)[1:-1]
                     if esc_tok and esc_tok != tok:
                         cleaned = cleaned.replace(esc_tok, "***")
+    cleaned = _WEBHOOK_URL_USERINFO_RE.sub(r"\1\2***", cleaned)
     cleaned = _WEBHOOK_TOKEN_PATH_RE.sub(r"\1***", cleaned)
     cleaned = _ROBLOX_COOKIE_RE.sub("<redacted>", cleaned)
     return cleaned
@@ -404,36 +431,78 @@ class DiscordWebhookNotifier:
                 resp.read(_MAX_RESPONSE_BYTES)
                 return WebhookSendResult(sent=200 <= status < 300, status_code=status)
         except urllib.error.HTTPError as err:
+            err_headers: Optional[dict[str, str]] = None
+            err_text = ""
+            status_code: Optional[int] = None
             try:
-                err_headers = {k: v for k, v in err.headers.items()} if err.headers else None
-                err_text = err.read(_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
-                status_code = int(err.code)
+                if err.headers:
+                    try:
+                        err_headers = {k: v for k, v in err.headers.items()}
+                    except Exception:
+                        err_headers = None
+                try:
+                    raw_status = err.code
+                    status_code = int(raw_status) if raw_status is not None else None
+                except (TypeError, ValueError):
+                    status_code = None
+                try:
+                    raw_err = err.read(_MAX_RESPONSE_BYTES)
+                    err_text = (
+                        raw_err.decode("utf-8", errors="replace")
+                        if isinstance(raw_err, (bytes, bytearray))
+                        else str(raw_err or "")
+                    )
+                except (http.client.HTTPException, TimeoutError, OSError):
+                    err_text = ""
             finally:
-                err.close()
-            if status_code >= 500 or status_code == 429:
-                retry_delay = _parse_retry_after_delay(
-                    err_headers,
-                    err_text,
+                try:
+                    err.close()
+                except Exception:
+                    pass
+            try:
+                if status_code is not None and (status_code >= 500 or status_code == 429):
+                    retry_delay = _parse_retry_after_delay(
+                        err_headers,
+                        err_text,
+                        status_code=status_code,
+                    )
+                    if retry_delay is not None and retry_delay > 0.0:
+                        with self._lock:
+                            cur_url = self.url.strip() if isinstance(self.url, str) else ""
+                            if cur_url == target_url:
+                                try:
+                                    fail_now = float(self._time())
+                                except Exception:
+                                    fail_now = now
+                                if not math.isfinite(fail_now):
+                                    fail_now = now
+                                self._extend_cooldown_locked(
+                                    key,
+                                    fail_now,
+                                    retry_delay,
+                                    apply_global=(status_code == 429),
+                                )
+                safe_text = _scrub_webhook_secrets(err_text[:200], target_url)
+                LOGGER.warning("Discord webhook HTTP %s for %s: %s", status_code, key, safe_text)
+                err_msg = f"HTTP {status_code}: {safe_text}" if status_code is not None else safe_text
+                return WebhookSendResult(
+                    sent=False,
                     status_code=status_code,
+                    error=err_msg,
                 )
-                if retry_delay is not None and retry_delay > 0.0:
-                    with self._lock:
-                        cur_url = self.url.strip() if isinstance(self.url, str) else ""
-                        if cur_url == target_url:
-                            fail_now = float(self._time())
-                            self._extend_cooldown_locked(
-                                key,
-                                fail_now,
-                                retry_delay,
-                                apply_global=(status_code == 429),
-                            )
-            safe_text = _scrub_webhook_secrets(err_text[:200], target_url)
-            LOGGER.warning("Discord webhook HTTP %s for %s: %s", status_code, key, safe_text)
-            return WebhookSendResult(
-                sent=False,
-                status_code=status_code,
-                error=f"HTTP {status_code}: {safe_text}",
-            )
+            except Exception as exc:
+                safe_exc = _scrub_webhook_secrets(str(exc), target_url)
+                LOGGER.warning(
+                    "Discord webhook HTTP %s post-processing failed for %s: %s",
+                    status_code,
+                    key,
+                    safe_exc,
+                )
+                return WebhookSendResult(
+                    sent=False,
+                    status_code=status_code,
+                    error=safe_exc,
+                )
         except (
             urllib.error.URLError,
             http.client.HTTPException,

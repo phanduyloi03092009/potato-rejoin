@@ -188,6 +188,20 @@ def _truncate_cell(text: str, width: int) -> str:
     return text[: width - 3] + "..."
 
 
+def _collapse_ws(value: Any, default: str = "") -> str:
+    text = " ".join(str(value).split())
+    return text if text else default
+
+
+def _format_http_endpoint(raw_host: Optional[str], port: int) -> str:
+    host = str(raw_host or "").strip()
+    if host in ("", "0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    elif ":" in host and not (host.startswith("[") and host.endswith("]")):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
 def _state_color_code(state: str, halted: bool, paused: bool) -> str:
     if halted or state in ("halted", "error"):
         return "\x1b[31m"  # red
@@ -846,8 +860,10 @@ def render_tui_snapshot(
     divider = "-" * table_width
     cpu_part = f"  Host CPU: {cpu_pct:.1f}%" if cpu_pct is not None else ""
     ram_part = f"  Host RAM: {ram_pct:.2f}%" if ram_pct is not None else ""
-    title_plain = _truncate_cell(f"=== {tool_name} v{__version__} ===", cols)
-    meta_raw = f"[{now_str}] backend={backend_mode} tick={tick_count} uptime={uptime}{cpu_part}{ram_part}"
+    tool_name_clean = _collapse_ws(tool_name, "Potato Rejoin")
+    backend_clean = _collapse_ws(backend_mode, "unknown")
+    title_plain = _truncate_cell(f"=== {tool_name_clean} v{__version__} ===", cols)
+    meta_raw = f"[{now_str}] backend={backend_clean} tick={tick_count} uptime={uptime}{cpu_part}{ram_part}"
     meta_budget = cols - len(title_plain) - 2
     if meta_budget >= 8:
         meta_plain = _truncate_cell(meta_raw, meta_budget)
@@ -857,9 +873,11 @@ def render_tui_snapshot(
 
     out: list[str] = [title_line]
     if dashboard_url:
-        dash_label = "Dashboard: "
-        dash_val = _truncate_cell(dashboard_url, max(1, cols - len(dash_label)))
-        out.append(f"{dash_label}{cyan}{dash_val}{reset}")
+        dash_clean = _collapse_ws(dashboard_url)
+        if dash_clean:
+            dash_label = "Dashboard: "
+            dash_val = _truncate_cell(dash_clean, max(1, cols - len(dash_label)))
+            out.append(f"{dash_label}{cyan}{dash_val}{reset}")
     out.append(
         _truncate_cell(
             f"Summary: total={summary.get('total_accounts', len(accounts))} | "
@@ -881,9 +899,9 @@ def render_tui_snapshot(
     out.append(divider)
 
     for acc in accounts:
-        state = str(acc.get("state") or "unknown")
+        state = _collapse_ws(acc.get("state") or "unknown", "unknown")
         color = _state_color_code(state, bool(acc.get("halted")), bool(acc.get("paused")))
-        pid_str = _truncate_cell(str(acc.get("pid") if acc.get("pid") is not None else "-"), 7)
+        pid_str = _truncate_cell(_collapse_ws(acc.get("pid") if acc.get("pid") is not None else "-", "-"), 7)
         cpu_str = _truncate_cell(
             f"{acc['cpu_percent']:.1f}%" if acc.get("cpu_percent") is not None else "-",
             7,
@@ -901,14 +919,22 @@ def render_tui_snapshot(
             f"{acc.get('rejoins_last_hour', 0)}/{acc.get('total_rejoins', 0)}",
             9,
         )
-        detail = ""
+        detail_msg = (
+            _collapse_ws(acc.get("halt_reason") or "")
+            or _collapse_ws(acc.get("last_error_message") or "")
+            or _collapse_ws(acc.get("last_action") or "")
+            or "-"
+        )
         if acc.get("last_error_code") is not None:
-            detail = f"E{acc['last_error_code']} "
-        detail += str(acc.get("halt_reason") or acc.get("last_error_message") or acc.get("last_action") or "-")
+            detail = _collapse_ws(f"E{acc['last_error_code']} {detail_msg}", "-")
+        else:
+            detail = detail_msg
 
+        acc_id_str = _collapse_ws(acc.get("account_id") if acc.get("account_id") is not None else "-", "-")
+        pkg_name_str = _collapse_ws(acc.get("package_name") if acc.get("package_name") is not None else "-", "-")
         row_prefix = (
-            f"{_truncate_cell(str(acc.get('account_id', '-')), 14):<14} "
-            f"{_truncate_cell(str(acc.get('package_name', '-')), 26):<26} "
+            f"{_truncate_cell(acc_id_str, 14):<14} "
+            f"{_truncate_cell(pkg_name_str, 26):<26} "
         )
         row_state = f"{_truncate_cell(state, 11):<11}"
         row_suffix = (
@@ -944,7 +970,7 @@ def render_tui_snapshot(
     if unmatched_err_msg:
         out.append(
             f"{dim}{yellow}"
-            + _truncate_cell(f"WARN: {unmatched_err_msg}", cols)
+            + _truncate_cell(f"WARN: {_collapse_ws(unmatched_err_msg)}", cols)
             + f"{reset}"
         )
 
@@ -952,11 +978,11 @@ def render_tui_snapshot(
         out.append(divider)
         out.append(f"{bold}Recent Events:{reset}")
         for ev in events[:5]:
-            code_part = f" [code={ev['error_code']}]" if ev.get("error_code") is not None else ""
-            ev_line = (
-                f"  - {ev.get('account_id') or ev.get('package_name') or '-'} "
-                f"({ev.get('kind')}){code_part}: {str(ev.get('message') or '')}"
-            )
+            code_part = f" [code={_collapse_ws(ev['error_code'])}]" if ev.get("error_code") is not None else ""
+            ev_who = _collapse_ws(ev.get("account_id") or ev.get("package_name") or "-", "-")
+            ev_kind = _collapse_ws(ev.get("kind"))
+            ev_msg = _collapse_ws(ev.get("message") or "")
+            ev_line = f"  - {ev_who} ({ev_kind}){code_part}: {ev_msg}"
             out.append(_truncate_cell(ev_line, cols))
 
     out.append("")
@@ -1439,7 +1465,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return 1
 
     use_ansi = (not args.no_tui) and _enable_windows_ansi(sys.stdout)
-    tui_style = getattr(args, "tui_style", "auto")
+    tui_style = getattr(args, "tui_style", None)
     ansi_cleared = False
 
     def _on_tick(snapshot: Mapping[str, Any]) -> None:
@@ -1461,7 +1487,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 sys.stdout.write(frame.encode(enc, errors="replace").decode(enc, errors="replace"))
             sys.stdout.flush()
         else:
-            print(frame, flush=True)
+            try:
+                print(frame, flush=True)
+            except UnicodeEncodeError:
+                enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                print(frame.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
     engine = WatchdogEngine(
         cfg,
@@ -1540,7 +1570,7 @@ def _write_secret_file_0600(path: Path, content: str) -> None:
 
 
 _SCHEMELESS_ROBLOX_URL_RE = re.compile(
-    r"^(?:(?:www|web|m|share)\.)?roblox\.com(?:/|\?|$)|^ro\.blox\.com(?:/|\?|$)|^/(?:share(?:[-_]links)?|games)(?:/|\?|$)",
+    r"^(?:(?:www|web|m|share)\.)?roblox\.com(?::\d+)?(?:/|\?|$)|^ro\.blox\.com(?::\d+)?(?:/|\?|$)|^/(?:share(?:[-_]links)?|games)(?:/|\?|$)",
     flags=re.IGNORECASE,
 )
 _ROBLOX_GAMES_PATH_RE = re.compile(r"/games/(\d+)", flags=re.IGNORECASE)
@@ -1589,7 +1619,9 @@ def _detect_target_from_url(raw: str, *, _depth: int = 0) -> Optional[dict[str, 
         return None
 
     scheme_low = parsed.scheme.lower()
-    host_low = parsed.netloc.lower()
+    host_low = (parsed.hostname or "").lower()
+    if scheme_low not in ("http", "https") and not host_low:
+        host_low = parsed.netloc.lower()
     path_low = parsed.path.lower()
 
     if scheme_low in ("http", "https"):
@@ -1925,6 +1957,11 @@ def _apply_prefixes_to_auto_setup(
         )
 
     cfg.accounts = new_accounts
+    if len(new_accounts) >= 3:
+        cfg.startup_grace_sec = max(cfg.startup_grace_sec, 90.0)
+        cfg.launch_stagger_sec = max(cfg.launch_stagger_sec, 12.0)
+        for acc in cfg.accounts:
+            acc.heartbeat_timeout_sec = max(acc.heartbeat_timeout_sec, 120.0)
     summary["packages_found"] = packages
     summary["accounts_configured"] = len(cfg.accounts)
     summary["executors_discovered"] = discovered
@@ -1987,7 +2024,9 @@ def _cmd_auto_setup(args: argparse.Namespace) -> int:
             return 1
 
         if auto_detected_target is not None:
-            join_mode = str(auto_detected_target["join_mode"])
+            det_mode = str(auto_detected_target["join_mode"])
+            if not (det_mode == JoinMode.PUBLIC.value and str(join_mode).strip().lower() == JoinMode.AUTO_HOP.value):
+                join_mode = det_mode
             if auto_detected_target.get("place_id") is not None:
                 place_id = int(auto_detected_target["place_id"])
             elif join_mode == JoinMode.SHARE_LINK.value:
@@ -2011,7 +2050,9 @@ def _cmd_auto_setup(args: argparse.Namespace) -> int:
                 print(f"Auto-setup failed: {exc}", file=sys.stderr)
                 return 1
             if mode_url is not None:
-                join_mode = str(mode_url["join_mode"])
+                det_mode = str(mode_url["join_mode"])
+                if not (det_mode == JoinMode.PUBLIC.value and str(join_mode).strip().lower() == JoinMode.AUTO_HOP.value):
+                    join_mode = det_mode
                 if mode_url.get("place_id") is not None and (
                     int(mode_url["place_id"]) > 0 or join_mode == JoinMode.SHARE_LINK.value
                 ):
@@ -2042,21 +2083,26 @@ def _cmd_auto_setup(args: argparse.Namespace) -> int:
             print(f"Auto-setup failed: {exc}", file=sys.stderr)
             return 1
         if detected_url is not None:
-            join_mode = str(detected_url["join_mode"])
-            if join_mode == JoinMode.SHARE_LINK.value:
+            detected_mode = str(detected_url["join_mode"])
+            if detected_mode == JoinMode.SHARE_LINK.value:
+                join_mode = detected_mode
                 if place_id == 2753915549:
                     place_id = 0
                 url = detected_url.get("canonical_url")
-            elif join_mode == JoinMode.PRIVATE_SERVER_LINK.value:
+            elif detected_mode == JoinMode.PRIVATE_SERVER_LINK.value:
+                join_mode = detected_mode
                 if detected_url.get("place_id"):
                     place_id = int(detected_url["place_id"])
                 url = detected_url.get("canonical_url")
-            elif join_mode == JoinMode.JOB_ID.value:
+            elif detected_mode == JoinMode.JOB_ID.value:
+                join_mode = detected_mode
                 if detected_url.get("place_id"):
                     place_id = int(detected_url["place_id"])
                 job_id_override = detected_url.get("job_id")
                 url = None
-            elif join_mode == JoinMode.PUBLIC.value:
+            elif detected_mode == JoinMode.PUBLIC.value:
+                if str(join_mode).strip().lower() != JoinMode.AUTO_HOP.value:
+                    join_mode = JoinMode.PUBLIC.value
                 place_id = int(detected_url["place_id"])
                 url = None
 
@@ -2074,25 +2120,47 @@ def _cmd_auto_setup(args: argparse.Namespace) -> int:
     cookie_out_dir = (output.resolve().parent / ".cookies") if extract_cookies else None
     effective_setup_mode = JoinMode.PUBLIC.value if job_id_override else join_mode
     try:
-        cfg, summary = auto_setup_config(
-            backend,
-            default_place_id=place_id,
-            join_mode=effective_setup_mode,
-            share_or_vip_url=url,
-            extract_root_cookies=extract_cookies,
-            cookie_output_dir=cookie_out_dir,
-        )
-        _apply_prefixes_to_auto_setup(
-            cfg,
-            summary,
-            backend=backend,
-            prefixes=prefixes,
-            default_place_id=place_id,
-            join_mode=effective_setup_mode,
-            url=url,
-            extract_cookies=extract_cookies,
-            cookie_out_dir=cookie_out_dir,
-        )
+        supports_prefixes = False
+        try:
+            import inspect
+
+            sig = inspect.signature(auto_setup_config)
+            supports_prefixes = "package_prefixes" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_prefixes = False
+
+        if supports_prefixes:
+            cfg, summary = auto_setup_config(
+                backend,
+                default_place_id=place_id,
+                join_mode=effective_setup_mode,
+                share_or_vip_url=url,
+                extract_root_cookies=extract_cookies,
+                cookie_output_dir=cookie_out_dir,
+                package_prefixes=prefixes,
+            )
+        else:
+            cfg, summary = auto_setup_config(
+                backend,
+                default_place_id=place_id,
+                join_mode=effective_setup_mode,
+                share_or_vip_url=url,
+                extract_root_cookies=extract_cookies,
+                cookie_output_dir=cookie_out_dir,
+            )
+            _apply_prefixes_to_auto_setup(
+                cfg,
+                summary,
+                backend=backend,
+                prefixes=prefixes,
+                default_place_id=place_id,
+                join_mode=effective_setup_mode,
+                url=url,
+                extract_cookies=extract_cookies,
+                cookie_out_dir=cookie_out_dir,
+            )
         if job_id_override:
             for acc in cfg.accounts:
                 acc.join_mode = JoinMode.JOB_ID
@@ -2159,8 +2227,7 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
     if args.endpoint:
         endpoint = args.endpoint
     elif cfg is not None:
-        host = "127.0.0.1" if cfg.server.host in ("0.0.0.0", "::", "") else cfg.server.host
-        endpoint = f"http://{host}:{cfg.server.port}"
+        endpoint = _format_http_endpoint(cfg.server.host, cfg.server.port)
     else:
         endpoint = "http://127.0.0.1:8787"
     auth_token = (cfg.server.auth_token or "") if cfg is not None else ""
@@ -2278,15 +2345,18 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
         )
         return 1
 
-    scoped_by_dir: dict[str, tuple[str, str]] = {}
-    if not explicit_targets and cfg is not None and discovered:
-        acc_by_pkg: dict[str, AccountProfile] = {}
+    acc_by_pkg: dict[str, AccountProfile] = {}
+    if cfg is not None:
         for acc in cfg.accounts:
             pkg_key = (acc.package_name or "").strip()
             if not pkg_key:
                 continue
             if pkg_key not in acc_by_pkg or acc.enabled:
                 acc_by_pkg[pkg_key] = acc
+    package_accounts: dict[str, str] = {pkg: acc.id for pkg, acc in acc_by_pkg.items()}
+
+    scoped_by_dir: dict[str, tuple[str, str]] = {}
+    if not explicit_targets and acc_by_pkg and discovered:
         for entry in discovered:
             raw_ae = entry.get("autoexec")
             if raw_ae and entry.get("scoped_storage") and entry.get("package_name"):
@@ -2307,6 +2377,8 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
         "low_gfx": low_gfx,
         "custom_script_url": script_url,
     }
+    if package_accounts:
+        common_deploy_opts["package_accounts"] = package_accounts
     try:
         if scoped_by_dir:
             shared_dirs = [d for d in target_dirs if d not in scoped_by_dir]
@@ -2893,7 +2965,14 @@ def _cmd_add_account(args: argparse.Namespace) -> int:
         if args.place_id is not None:
             entry["place_id"] = args.place_id
         if args.join_mode is not None:
+            new_mode = str(args.join_mode).strip().lower()
             entry["join_mode"] = args.join_mode
+            if new_mode != JoinMode.PRIVATE_SERVER_LINK.value and args.private_server is None:
+                entry["private_server_code"] = None
+            if new_mode != JoinMode.SHARE_LINK.value and args.share_code is None:
+                entry["share_code"] = None
+            if new_mode != JoinMode.JOB_ID.value and args.job_id is None:
+                entry["job_id"] = None
         if args.job_id is not None:
             entry["job_id"] = args.job_id
         if args.private_server is not None:
@@ -3935,8 +4014,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--tui-style",
         choices=_VALID_TUI_STYLES,
-        default="auto",
-        help="Live ANSI TUI layout style (auto, shouko, wide)",
+        default=None,
+        help="Live ANSI TUI layout style (auto, shouko, wide; defaults to POTATO_TUI_STYLE or auto)",
     )
     p_run.add_argument("--no-dashboard", action="store_true", help="Disable HTTP Web Dashboard server")
     p_run.add_argument(
@@ -4133,9 +4212,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dep.add_argument(
         "--low-gfx",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Set CONFIG.LOW_GFX_CLEANER = true (keeps FPS_CAP unchanged; inherits config optimizer.lua_low_gfx when omitted)",
+        help="Enable/disable CONFIG.LOW_GFX_CLEANER (--low-gfx / --no-low-gfx; inherits config optimizer.lua_low_gfx when omitted, keeps FPS_CAP unchanged)",
     )
     p_dep.add_argument(
         "--script-url",

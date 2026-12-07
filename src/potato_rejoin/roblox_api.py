@@ -25,6 +25,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
+from .launcher import parse_share_link_input
+
 DEFAULT_USERS_BASE_URL = "https://users.roblox.com"
 DEFAULT_PRESENCE_BASE_URL = "https://presence.roblox.com"
 DEFAULT_GAMES_BASE_URL = "https://games.roblox.com"
@@ -178,6 +180,10 @@ def _parse_optional_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.isascii() and stripped.isdigit():
@@ -200,6 +206,14 @@ def _parse_optional_str(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text if text else None
+
+
+def _first_non_empty_str(*values: Any) -> str | None:
+    for val in values:
+        parsed = _parse_optional_str(val)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
@@ -804,6 +818,8 @@ class GamesClient(_BaseRobloxClient):
 
     @staticmethod
     def _normalize_sort_order(sort_order: str | int) -> str:
+        if isinstance(sort_order, bool):
+            raise ValueError(f"Invalid sort_order {sort_order!r}; expected 'Asc' or 'Desc'")
         if sort_order in ("Asc", "asc", 1, "1"):
             return "Asc"
         if sort_order in ("Desc", "desc", 2, "2"):
@@ -822,7 +838,12 @@ class GamesClient(_BaseRobloxClient):
         if isinstance(raw_tokens, list):
             tokens = tuple(str(tok) for tok in raw_tokens if tok is not None)
         fps = _parse_optional_float(entry.get("fps"))
-        ping = _parse_optional_int(entry.get("ping"))
+        raw_ping = entry.get("ping")
+        ping = _parse_optional_int(raw_ping)
+        if ping is None:
+            ping_float = _parse_optional_float(raw_ping)
+            if ping_float is not None and ping_float >= 0.0:
+                ping = int(round(ping_float))
         return PublicServerInfo(
             id=server_id,
             max_players=max_players,
@@ -989,27 +1010,10 @@ class ShareLinkResolver(_BaseRobloxClient):
         raw_type = link_type.strip()
         cleaned_type = raw_type or "Server"
 
-        lower_id = cleaned_id.lower()
-        if "://" in cleaned_id or lower_id.startswith(("www.roblox.com/", "roblox.com/", "web.roblox.com/", "m.roblox.com/")):
-            url_to_parse = cleaned_id if "://" in cleaned_id else f"https://{cleaned_id}"
-            try:
-                parsed_url = urllib.parse.urlparse(url_to_parse)
-            except ValueError as exc:
-                raise ValueError(f"Invalid Roblox share link URL: {exc}") from exc
-            qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=False)
-            extracted_code = ""
-            for q_key, q_vals in qs.items():
-                if q_key.lower() == "code" and q_vals and q_vals[0].strip():
-                    extracted_code = q_vals[0].strip()
-                    break
-            if not extracted_code:
-                raise ValueError("Share link URL is missing required 'code' parameter")
-            cleaned_id = extracted_code
-            if not raw_type or raw_type == "Server":
-                for q_key, q_vals in qs.items():
-                    if q_key.lower() == "type" and q_vals and q_vals[0].strip():
-                        cleaned_type = q_vals[0].strip()
-                        break
+        extracted_code, extracted_type = parse_share_link_input(cleaned_id)
+        cleaned_id = extracted_code
+        if (not raw_type or raw_type == "Server") and extracted_type:
+            cleaned_type = extracted_type
 
         cookie_header = _normalize_cookie_header(cookie)
         csrf_key = hashlib.sha256(cookie_header.encode("utf-8")).hexdigest()
@@ -1033,7 +1037,7 @@ class ShareLinkResolver(_BaseRobloxClient):
         invite_data: Mapping[str, Any] = {}
         for key in ("privateServerInviteData", "experienceInviteData"):
             nested = payload.get(key)
-            if isinstance(nested, Mapping):
+            if isinstance(nested, Mapping) and nested:
                 invite_data = nested
                 break
 
@@ -1043,24 +1047,28 @@ class ShareLinkResolver(_BaseRobloxClient):
         universe_id = _parse_optional_int(invite_data.get("universeId"))
         if universe_id is None:
             universe_id = _parse_optional_int(payload.get("universeId"))
-        access_code = _parse_optional_str(
-            invite_data.get("linkCode")
-            or payload.get("linkCode")
-            or invite_data.get("privateServerAccessCode")
-            or invite_data.get("accessCode")
-            or payload.get("privateServerAccessCode")
-            or payload.get("accessCode")
+        access_code = _first_non_empty_str(
+            invite_data.get("linkCode"),
+            payload.get("linkCode"),
+            invite_data.get("privateServerAccessCode"),
+            invite_data.get("accessCode"),
+            payload.get("privateServerAccessCode"),
+            payload.get("accessCode"),
         )
-        instance_id = _parse_optional_str(
-            invite_data.get("gameInstanceId")
-            or invite_data.get("instanceId")
-            or payload.get("gameInstanceId")
-            or payload.get("instanceId")
+        instance_id = _first_non_empty_str(
+            invite_data.get("gameInstanceId"),
+            invite_data.get("instanceId"),
+            payload.get("gameInstanceId"),
+            payload.get("instanceId"),
         )
-        launch_data = _parse_optional_str(
-            invite_data.get("launchData") or payload.get("launchData")
+        launch_data = _first_non_empty_str(
+            invite_data.get("launchData"),
+            payload.get("launchData"),
         )
-        status = _parse_optional_str(invite_data.get("status") or payload.get("status"))
+        status = _first_non_empty_str(
+            invite_data.get("status"),
+            payload.get("status"),
+        )
 
         return ResolvedShareLink(
             link_id=cleaned_id,

@@ -402,6 +402,7 @@ _SU_FALLBACK_PATHS: tuple[str, ...] = (
 )
 
 _UID0_RE = re.compile(r"\buid=0(?:\D|$)")
+_UID2000_RE = re.compile(r"\buid=2000(?:\D|$)")
 _TERMUX_SU_STUB_MARKER = "no su program found"
 _TERMUX_TSU_MISSING_MARKER = "no superuser binary detected"
 _SU_SYNTAX_ERR_MARKERS: tuple[str, ...] = (
@@ -521,7 +522,8 @@ def _sanitized_system_env(
         return None
     has_ld = "LD_PRELOAD" in os.environ or "LD_LIBRARY_PATH" in os.environ
     need_android = ensure_android_vars and (
-        "ANDROID_ROOT" not in os.environ or "ANDROID_DATA" not in os.environ
+        not (os.environ.get("ANDROID_ROOT") or "").strip()
+        or not (os.environ.get("ANDROID_DATA") or "").strip()
     )
     if not has_ld and not need_android:
         return None
@@ -529,8 +531,10 @@ def _sanitized_system_env(
     clean.pop("LD_PRELOAD", None)
     clean.pop("LD_LIBRARY_PATH", None)
     if ensure_android_vars:
-        clean.setdefault("ANDROID_ROOT", "/system")
-        clean.setdefault("ANDROID_DATA", "/data")
+        if not (clean.get("ANDROID_ROOT") or "").strip():
+            clean["ANDROID_ROOT"] = "/system"
+        if not (clean.get("ANDROID_DATA") or "").strip():
+            clean["ANDROID_DATA"] = "/data"
     return clean
 
 
@@ -739,7 +743,9 @@ def _parse_ps_pids(ps_lines: Sequence[str], target_pkgs: set[str]) -> dict[str, 
             continue
         if pid_col is None:
             upper_cols = [c.upper() for c in cols]
-            if "PID" in upper_cols and any(h in upper_cols for h in ("USER", "UID", "PPID", "NAME", "CMD", "ARGS")):
+            if "PID" in upper_cols and any(
+                h in upper_cols for h in ("USER", "UID", "PPID", "NAME", "CMD", "COMMAND", "ARGS")
+            ):
                 pid_col = upper_cols.index("PID")
                 continue
         proc_name = cols[-1]
@@ -840,7 +846,7 @@ class PrivilegeBackend(ABC):
         to apply best-effort `chmod 0644` (tolerating FUSE/sdcardfs) for shared scripts such
         as Lua Autoexecute files accessed by Android app UIDs (`u0_aXXX`).
         """
-        safe_path = _validate_path_arg(path)
+        safe_path = _validate_file_target_path(path)
         if not isinstance(content, str):
             raise TypeError("content must be a string")
 
@@ -920,7 +926,7 @@ class PrivilegeBackend(ABC):
 
     def push_file(self, local_path: Union[str, Path], remote_path: str) -> CommandResult:
         """Push a local file to *remote_path* in the backend's context."""
-        safe_remote = _validate_path_arg(remote_path)
+        safe_remote = _validate_file_target_path(remote_path)
         local_p = Path(local_path)
         if not local_p.is_file():
             return CommandResult(
@@ -1165,7 +1171,7 @@ class PrivilegeBackend(ABC):
             return ""
         grep_expr = (
             "grep -iE -A 8 "
-            "'resumedactivity|mfocusedapp|resumed activities in task display areas|\\* resumed:'"
+            "'resumedactivity|mfocusedapp|resumed activities in task display areas|\\* resumed:|^[[:space:]]*resumed:'"
         )
         res = self.run_shell(f"dumpsys activity activities | {grep_expr}", timeout=10.0)
         if res.ok and res.stdout:
@@ -1243,7 +1249,7 @@ class PrivilegeBackend(ABC):
         if ps_lines and ps_missing:
             for pkg, pids in _parse_ps_pids(ps_lines, ps_missing).items():
                 out[pkg] = sorted(set(pids))
-        complete = (not res.timed_out) or done_seen
+        complete = done_seen or (not res.timed_out and res.ok)
         return out, complete
 
     def _get_pids_batch_shell(self, packages: Sequence[str]) -> dict[str, list[int]]:
@@ -1470,9 +1476,9 @@ class PrivilegeBackend(ABC):
 
         ps_hits = _parse_ps_pids(ps_lines, ps_missing) if (ps_lines and ps_missing) else {}
 
-        # B3: Never treat unvisited clones as confirmed dead after a partial timeout in phase 1.
+        # B3: Never treat unvisited clones as confirmed dead after a partial timeout or shell error in phase 1.
         recovered_pkgs: set[str] = set()
-        if res.timed_out and not phase1_done:
+        if (res.timed_out or not res.ok) and not phase1_done:
             unconfirmed = [p for p in unique_pkgs if not out[p]["pids"] and p not in ps_hits]
             if unconfirmed:
                 fb_pids, fb_complete = self._get_pids_batch_shell_status(unconfirmed)
@@ -1576,7 +1582,11 @@ class RootBackend(PrivilegeBackend):
                 timeout=timeout,
                 env=clean_env,
             )
-            if res_uid0.ok:
+            if (
+                not res_uid0.timed_out
+                and res_uid0.returncode != 127
+                and not _is_su_dash_c_syntax_error(res_uid0)
+            ):
                 self._su_mode = "aosp_uid0"
                 return res_uid0
         return res
@@ -1598,7 +1608,7 @@ class RootBackend(PrivilegeBackend):
         world_readable: bool = False,
     ) -> bool:
         """Write UTF-8 *content* to *path* as UID 0 (`0600` default; best-effort `0644` if `world_readable`)."""
-        safe_path = _validate_path_arg(path)
+        safe_path = _validate_file_target_path(path)
         if not isinstance(content, str):
             raise TypeError("content must be a string")
         if _is_effective_root():
@@ -1678,6 +1688,30 @@ class RootBackend(PrivilegeBackend):
         argv = self._su_argv(cmd)
         clean_env = None if argv[0] == "sh" else _sanitized_system_env(self._su_path)
         res = _call_exec_argv_stdin(argv, raw, timeout=timeout, env=clean_env)
+        if (
+            not res.ok
+            and argv[0] != "sh"
+            and self._su_mode == "dash_c"
+            and not res.timed_out
+            and res.returncode != 127
+            and _is_su_dash_c_syntax_error(res)
+        ):
+            res_uid0 = _call_exec_argv_stdin(
+                [self._su_path, "0", "sh", "-c", cmd],
+                raw,
+                timeout=timeout,
+                env=clean_env,
+            )
+            if (
+                not res_uid0.timed_out
+                and res_uid0.returncode != 127
+                and not _is_su_dash_c_syntax_error(res_uid0)
+            ):
+                self._su_mode = "aosp_uid0"
+                res = res_uid0
+            elif res_uid0.timed_out:
+                self.run_shell(f"rm -f {q_tmp}", timeout=3.0)
+                return res_uid0
         if res.timed_out:
             self.run_shell(f"rm -f {q_tmp}", timeout=3.0)
         return res
@@ -1747,7 +1781,7 @@ class ShizukuBackend(PrivilegeBackend):
 
     def run_shell(self, cmd: str, timeout: float = 10.0) -> CommandResult:
         # `rish` execs `/system/bin/app_process` even when installed under `$PREFIX/bin/rish`.
-        clean_env = _sanitized_system_env(self._rish_path, force=True)
+        clean_env = _sanitized_system_env(self._rish_path, ensure_android_vars=True, force=True)
         return _call_exec_argv([self._rish_path, "-c", cmd], timeout=timeout, env=clean_env)
 
     def get_resumed_activity(self) -> str:
@@ -1775,7 +1809,7 @@ class ShizukuBackend(PrivilegeBackend):
         )
 
     def capture_screencap_png(self) -> Optional[bytes]:
-        clean_env = _sanitized_system_env(self._rish_path, force=True)
+        clean_env = _sanitized_system_env(self._rish_path, ensure_android_vars=True, force=True)
         rc, stdout, _stderr, timed_out = _call_exec_argv_bytes(
             [self._rish_path, "-c", "screencap -p"],
             timeout=15.0,
@@ -2146,7 +2180,12 @@ class TermuxNonRootBackend(PrivilegeBackend):
             res_low = f"{res.stderr}\n{res.stdout}".lower()
             if _has_bal_denial_text(res_low):
                 saw_bal_err = True
-            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip().splitlines()[0]
+            raw_detail = (
+                (res.stderr or "").strip()
+                or (res.stdout or "").strip()
+                or f"exit {res.returncode}"
+            )
+            detail = raw_detail.splitlines()[0]
             if idx == 0:
                 primary_res = res
                 if "could not connect to socket" in res_low:
@@ -2904,13 +2943,22 @@ def _detect_environment_details(
 
     is_effective_root = _is_effective_root()
 
-    resolved_su = _resolve_su_binary(su_path)
+    explicit_su = su_path.strip() if isinstance(su_path, str) else ""
+    resolved_su_raw = _resolve_su_binary(su_path)
     resolved_rish_raw = _resolve_rish_binary(rish_path)
     resolved_adb = _resolve_adb_binary()
     resolved_termux_am = shutil.which("termux-am")
     resolved_wakelock = shutil.which("termux-wake-lock")
 
-    has_su = resolved_su is not None
+    if resolved_su_raw and explicit_su and explicit_su != "su":
+        has_su = bool(
+            _su_candidate_exists(resolved_su_raw)
+            or shutil.which(resolved_su_raw) is not None
+            or shutil.which(explicit_su) is not None
+        )
+    else:
+        has_su = resolved_su_raw is not None
+    resolved_su = resolved_su_raw if has_su else None
     try:
         rish_is_file = bool(resolved_rish_raw and os.path.isfile(resolved_rish_raw))
     except OSError:
@@ -2977,10 +3025,14 @@ def _detect_environment_details(
                     notes.append("`su` binary exists but root access was denied or inactive.")
 
         if has_rish and resolved_rish and not (short_circuit and root_available):
-            rish_env = _sanitized_system_env(resolved_rish, force=True)
+            rish_env = _sanitized_system_env(
+                resolved_rish,
+                ensure_android_vars=is_android,
+                force=True,
+            )
             rish_res = _call_exec_argv([resolved_rish, "-c", "id"], timeout=2.5, env=rish_env)
             shizuku_available = rish_res.ok and (
-                "uid=2000" in rish_res.stdout or bool(_UID0_RE.search(rish_res.stdout))
+                bool(_UID2000_RE.search(rish_res.stdout)) or bool(_UID0_RE.search(rish_res.stdout))
             )
             if not shizuku_available:
                 notes.append("`rish` found but Shizuku daemon is not responding.")
