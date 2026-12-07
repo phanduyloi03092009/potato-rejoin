@@ -132,7 +132,7 @@ class AccountProfile:
 
 @dataclass
 class OptimizerConfig:
-    """Android display, animation, wakelock, and allowlist-safe FFlag optimizations."""
+    """Android display, animation, wakelock, RAM cleaner, and allowlist-safe FFlag optimizations."""
 
     apply_on_start: bool = False
     wm_size: Optional[str] = None
@@ -141,6 +141,11 @@ class OptimizerConfig:
     trim_caches: bool = False
     wake_lock: bool = False
     fflags_allowlist_safe: dict[str, Any] = field(default_factory=dict)
+    auto_ram_cleaner: bool = False
+    ram_trim_threshold_percent: float = 82.0
+    ram_trim_interval_sec: float = 900.0
+    max_account_ram_mb: int = 0
+    lua_low_gfx: bool = False
 
 
 @dataclass
@@ -239,6 +244,15 @@ def _coerce_optional_float(value: Any) -> Optional[float]:
     return result
 
 
+def _normalize_epoch_seconds(value: Optional[float]) -> Optional[float]:
+    """Normalize Unix millisecond timestamps (> 1e11) to seconds."""
+    if value is None:
+        return None
+    if value > 1e11:
+        return value / 1000.0
+    return value
+
+
 def _coerce_optional_str(value: Any) -> Optional[str]:
     """Convert non-unset, non-None values to str."""
     if value is UNSET or value is None:
@@ -262,6 +276,7 @@ class HeartbeatPayload:
     error_message: Optional[str] = None
     source: str = "unknown"
     received_at: Optional[float] = None
+    error_timestamp: Optional[float] = None
 
     @classmethod
     def from_dict(
@@ -273,7 +288,7 @@ class HeartbeatPayload:
     ) -> HeartbeatPayload:
         """Build a ``HeartbeatPayload`` from snake_case or camelCase JSON payloads."""
         raw_ts = _pick_key(data, "timestamp", "ts")
-        ts_val = _coerce_optional_float(raw_ts)
+        ts_val = _normalize_epoch_seconds(_coerce_optional_float(raw_ts))
         ts = 0.0 if ts_val is None else ts_val
         raw_account = _pick_key(data, "account_id", "accountId")
         raw_package = _pick_key(data, "package_name", "packageName", "packageHint")
@@ -284,6 +299,7 @@ class HeartbeatPayload:
         raw_fps = _pick_key(data, "fps")
         raw_error_code = _pick_key(data, "error_code", "errorCode")
         raw_error_msg = _pick_key(data, "error_message", "errorMessage", "message")
+        raw_error_ts = _pick_key(data, "error_timestamp", "errorTimestamp", "lastErrorTimestamp")
         raw_source = _pick_key(data, "source")
 
         src_lower = (source or "").lower()
@@ -307,6 +323,7 @@ class HeartbeatPayload:
             error_message=_coerce_optional_str(raw_error_msg),
             source=resolved_source,
             received_at=received_at,
+            error_timestamp=_normalize_epoch_seconds(_coerce_optional_float(raw_error_ts)),
         )
 
 

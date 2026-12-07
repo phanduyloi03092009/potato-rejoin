@@ -360,6 +360,7 @@ def build_am_start_args(
     activity: Optional[str] = None,
     use_monkey: bool = False,
     windowing_mode: Optional[int] = None,
+    clear_task: bool = False,
 ) -> list[str]:
     """Build a safe argument list for `am start` or `monkey` targeting a specific package."""
     pkg = validate_package_name(package_name)
@@ -385,6 +386,11 @@ def build_am_start_args(
     args = ["am", "start"]
     if validated_windowing_mode is not None:
         args.extend(["--windowingMode", str(validated_windowing_mode)])
+    if clear_task:
+        # AOSP Intent.parseCommandArgs rejects nonexistent `--activity-new-task`;
+        # `am start` automatically ORs FLAG_ACTIVITY_NEW_TASK (0x10000000) with
+        # `--activity-clear-task` (0x8000) -> flg=0x10008000 (verified on Android 10).
+        args.append("--activity-clear-task")
 
     if uri is not None:
         safe_uri = _validate_uri_safe(uri)
@@ -434,6 +440,7 @@ def build_am_start_shell(
     activity: Optional[str] = None,
     use_monkey: bool = False,
     windowing_mode: Optional[int] = None,
+    clear_task: bool = False,
 ) -> str:
     """Build a POSIX shell command string with double-quoted URI (no spurious `\\&`)."""
     args = build_am_start_args(
@@ -442,6 +449,7 @@ def build_am_start_shell(
         activity=activity,
         use_monkey=use_monkey,
         windowing_mode=windowing_mode,
+        clear_task=clear_task,
     )
     parts: list[str] = []
     for idx, token in enumerate(args):

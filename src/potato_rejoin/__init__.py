@@ -97,8 +97,10 @@ _LAZY_EXPORTS: dict[str, str] = {
     "to_serializable": "models",
     # optimizer
     "get_android_id": "optimizer",
+    "send_trim_memory": "optimizer",
     "set_android_id": "optimizer",
     "set_freeform_multi_window": "optimizer",
+    "trim_running_packages_memory": "optimizer",
     # parsers
     "parse_meminfo_percent": "parsers",
     # screen_detector
@@ -225,6 +227,7 @@ __all__ = [
     "run_termux_menu",
     "save_config",
     "screen_detector",
+    "send_trim_memory",
     "set_android_id",
     "set_freeform_multi_window",
     "setup_shizuku_pair_in_termux",
@@ -232,5 +235,6 @@ __all__ = [
     "sync_cookies_from_device_clones",
     "termux_menu",
     "to_serializable",
+    "trim_running_packages_memory",
     "validate_config",
 ]

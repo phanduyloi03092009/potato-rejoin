@@ -568,19 +568,21 @@ class DashboardState:
         default_kind = "teleport_failed" if teleport_res else "lua_error"
         kind = str(data.get("kind") or default_kind)
 
-        raw_acc = data.get("accountId") if "accountId" in data else data.get("account_id")
-        raw_pkg = (
-            data.get("packageName")
-            if "packageName" in data
-            else data.get("package_name") or data.get("packageHint")
-        )
+        raw_acc = data.get("accountId")
+        if raw_acc is None or (isinstance(raw_acc, str) and not raw_acc.strip()):
+            raw_acc = data.get("account_id")
+        raw_pkg = data.get("packageName")
+        if raw_pkg is None or (isinstance(raw_pkg, str) and not raw_pkg.strip()):
+            raw_pkg = data.get("package_name")
+        if raw_pkg is None or (isinstance(raw_pkg, str) and not raw_pkg.strip()):
+            raw_pkg = data.get("packageHint")
         raw_ts = data.get("ts") if "ts" in data else data.get("timestamp")
         event_ts = now_ts
         if raw_ts is not None and not isinstance(raw_ts, bool):
             try:
                 parsed_ts = float(raw_ts)
                 if math.isfinite(parsed_ts) and parsed_ts > 0:
-                    event_ts = parsed_ts
+                    event_ts = parsed_ts / 1000.0 if parsed_ts > 1e11 else parsed_ts
             except (TypeError, ValueError):
                 pass
 
@@ -591,10 +593,12 @@ class DashboardState:
                 if clean_val is not None:
                     details[k] = clean_val
 
+        acc_str = str(raw_acc).strip() if raw_acc is not None else ""
+        pkg_str = str(raw_pkg).strip() if raw_pkg is not None else ""
         event = DetectionEvent(
             kind=kind,
-            account_id=str(raw_acc) if raw_acc is not None else None,
-            package_name=str(raw_pkg) if raw_pkg is not None else None,
+            account_id=acc_str or None,
+            package_name=pkg_str or None,
             error_code=error_code,
             message=message,
             source=source,

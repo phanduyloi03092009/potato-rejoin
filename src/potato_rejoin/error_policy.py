@@ -27,7 +27,14 @@ _ERROR_CODE_RE = re.compile(
     re.IGNORECASE,
 )
 _PERMANENT_BAN_RE = re.compile(
-    r"\b(?:perm(?:anent(?:ly)?)?\s*ban(?:ned)?|permaban(?:ned)?|banned)\b",
+    r"(?:"
+    r"\bperm(?:anent(?:ly)?)?\s*ban(?:ned)?\b"
+    r"|\bpermaban(?:ned)?\b"
+    r"|\b(?:you(?:'ve|'re)?|account|player|user)\s+(?:have\s+been\s+|has\s+been\s+|been\s+|were\s+|was\s+|are\s+|is\s+|got\s+)?banned\b"
+    r"|\bbeen\s+banned\b"
+    r"|\bbanned\s+from\s+(?:this\s+)?(?:game|experience|server|place)\b"
+    r"|^\s*banned(?:\s*[:!\-.]|\s*$)"
+    r")",
     re.IGNORECASE,
 )
 _NEGATED_OR_TEMP_BAN_RE = re.compile(
@@ -36,6 +43,10 @@ _NEGATED_OR_TEMP_BAN_RE = re.compile(
     r"|temp(?:orary|orarily)?\s+ban(?:ned)?"
     r"|banned\s+for\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
     r"|kicked\s+or\s+banned\s+from\s+an\s+experience"
+    r"|(?:will|may|might|can|could|would|should)\s+(?:get\s+(?:you|your\s+account)\s+|be\s+|result\s+in\s+(?:you\s+)?(?:being\s+|getting\s+)?)?(?:permanently\s+)?banned(?:\s+from\s+(?:this\s+)?(?:game|experience|server|place))?"
+    r"|(?:avoid|prevent|risk(?:ing)?|before)\s+(?:being\s+|getting\s+|you\s+get\s+)?(?:permanently\s+)?banned(?:\s+from\s+(?:this\s+)?(?:game|experience|server|place))?"
+    r"|(?:get|getting|be|being)\s+(?:permanently\s+)?banned\s+if\b"
+    r"|if\s+you\s+[^.!?\n]{0,60}\b(?:get|be)\s+(?:permanently\s+)?banned(?:\s+from\s+(?:this\s+)?(?:game|experience|server|place))?"
     r")\b",
     re.IGNORECASE,
 )
@@ -573,7 +584,7 @@ def evaluate_recovery(
 
     kind_lower = (event_kind or "disconnect").lower()
     resolved_code = error_code
-    if resolved_code is None and message and kind_lower not in ("native_crash", "sigsegv"):
+    if resolved_code is None and message and kind_lower not in ("native_crash", "sigsegv", "ram_limit"):
         resolved_code = parse_error_code_from_message(message)
 
     entry: Optional[ErrorPolicyEntry] = (
@@ -609,11 +620,11 @@ def evaluate_recovery(
         max_cd = 180.0
         reason = f"Unknown Roblox error code {resolved_code}: {message or event_kind}"
     else:
-        if kind_lower in ("cpu_freeze", "heartbeat_stale", "anr", "sigsegv", "native_crash"):
+        if kind_lower in ("cpu_freeze", "heartbeat_stale", "anr", "sigsegv", "native_crash", "ram_limit"):
             action = RecoveryAction.FORCE_STOP_CLEAN_WAIT
             base_cd = 10.0
             max_cd = 120.0
-            clean_cache = kind_lower in ("sigsegv", "native_crash")
+            clean_cache = kind_lower in ("sigsegv", "native_crash", "ram_limit")
             alert_required = kind_lower in ("sigsegv", "native_crash")
         else:
             action = RecoveryAction.REJOIN_SAME

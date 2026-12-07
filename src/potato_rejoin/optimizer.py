@@ -19,6 +19,20 @@ from .models import OptimizerConfig
 _WM_SIZE_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
 _TRIM_THRESHOLD_RE = re.compile(r"^\d+[KMG]?$")
 _ANDROID_ID_RE = re.compile(r"\A[0-9a-fA-F]{16}\Z")
+_AM_ERROR_LINE_RE = re.compile(
+    r"(?:^|\n)\s*(?:Error:|Exception occurred|java\.lang\.[A-Za-z0-9_]*Exception|SecurityException:|Permission Denial|Can't find service:)",
+    re.IGNORECASE,
+)
+
+TRIM_MEMORY_LEVELS: tuple[str, ...] = (
+    "RUNNING_MODERATE",
+    "RUNNING_LOW",
+    "RUNNING_CRITICAL",
+    "UI_HIDDEN",
+    "BACKGROUND",
+    "MODERATE",
+    "COMPLETE",
+)
 
 ANIMATION_SCALE_KEYS: tuple[str, ...] = (
     "window_animation_scale",
@@ -273,6 +287,117 @@ def restore_animations(backend: Any) -> list[Any]:
 def kill_background_processes(backend: Any):
     """Safely evict background/cached Android apps via `am kill-all`."""
     return backend.run_shell("am kill-all")
+
+
+def _validate_trim_memory_level(level: str) -> str:
+    if not isinstance(level, str):
+        raise ValueError(
+            f"Invalid trim memory level {level!r}; expected one of {TRIM_MEMORY_LEVELS}"
+        )
+    cleaned = level.strip().upper()
+    if cleaned not in TRIM_MEMORY_LEVELS:
+        raise ValueError(
+            f"Invalid trim memory level {level!r}; expected one of {TRIM_MEMORY_LEVELS}"
+        )
+    return cleaned
+
+
+def _has_am_error_output(res: Any) -> bool:
+    stderr = (getattr(res, "stderr", "") or "").strip()
+    stdout = (getattr(res, "stdout", "") or "").strip()
+    combined = f"{stderr}\n{stdout}" if (stderr and stdout) else (stderr or stdout)
+    return bool(combined and _AM_ERROR_LINE_RE.search(combined))
+
+
+def send_trim_memory(
+    backend: Any,
+    package_name: str,
+    level: str = "RUNNING_CRITICAL",
+) -> OptimizationStepResult:
+    """Ask Android ActivityManager to trim memory for *package_name* via `am send-trim-memory`."""
+    pkg = validate_package_name(package_name)
+    safe_level = _validate_trim_memory_level(level)
+    step_name = f"trim_memory:{pkg}"
+    if not getattr(backend, "can_force_stop", False):
+        return OptimizationStepResult(
+            step=step_name,
+            ok=False,
+            detail="requires Root/Shizuku/ADB",
+            returncode=1,
+        )
+    cmd = f"am send-trim-memory {pkg} {safe_level}"
+    res = backend.run_shell(cmd)
+    base_ok = _step_ok(res)
+    ok = base_ok and not _has_am_error_output(res)
+    rc = getattr(res, "returncode", 1) if not base_ok else (0 if ok else 1)
+    fallback = (
+        f"{cmd} timed out"
+        if getattr(res, "timed_out", False)
+        else (cmd if ok else f"{cmd} failed")
+    )
+    return OptimizationStepResult(
+        step=step_name,
+        ok=ok,
+        detail=_step_detail(res, fallback, ok=ok),
+        returncode=rc,
+    )
+
+
+def trim_running_packages_memory(
+    backend: Any,
+    package_names: Sequence[str],
+    *,
+    level: str = "RUNNING_CRITICAL",
+    kill_background: bool = True,
+) -> list[OptimizationStepResult]:
+    """Trim memory for each unique valid package, then optionally call `am kill-all` once."""
+    if isinstance(package_names, (str, bytes, bytearray)):
+        raise TypeError("package_names must be a sequence of package names, not a bare string")
+    safe_level = _validate_trim_memory_level(level)
+
+    unique_pkgs: list[str] = []
+    seen: set[str] = set()
+    for raw_pkg in package_names:
+        if raw_pkg is None or (isinstance(raw_pkg, str) and not raw_pkg.strip()):
+            continue
+        pkg = validate_package_name(raw_pkg)
+        if pkg not in seen:
+            seen.add(pkg)
+            unique_pkgs.append(pkg)
+
+    results: list[OptimizationStepResult] = [
+        send_trim_memory(backend, pkg, level=safe_level) for pkg in unique_pkgs
+    ]
+
+    if kill_background:
+        if not getattr(backend, "can_force_stop", False):
+            results.append(
+                OptimizationStepResult(
+                    step="kill_background",
+                    ok=False,
+                    detail="requires Root/Shizuku/ADB",
+                    returncode=1,
+                )
+            )
+        else:
+            kb_res = kill_background_processes(backend)
+            kb_base_ok = _step_ok(kb_res)
+            kb_ok = kb_base_ok and not _has_am_error_output(kb_res)
+            kb_rc = getattr(kb_res, "returncode", 1) if not kb_base_ok else (0 if kb_ok else 1)
+            kb_fallback = (
+                "am kill-all timed out"
+                if getattr(kb_res, "timed_out", False)
+                else ("am kill-all" if kb_ok else "am kill-all failed")
+            )
+            results.append(
+                OptimizationStepResult(
+                    step="kill_background",
+                    ok=kb_ok,
+                    detail=_step_detail(kb_res, kb_fallback, ok=kb_ok),
+                    returncode=kb_rc,
+                )
+            )
+    return results
 
 
 def trim_caches(backend: Any, threshold: str = "9999999999"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field, replace
+import inspect
 import logging
 import math
 import os
@@ -58,14 +59,17 @@ from .models import (
     PotatoConfig,
     RecoveryAction,
     RecoveryDecision,
+    _normalize_epoch_seconds,
     to_serializable,
 )
 from .optimizer import (
+    acquire_wake_lock,
     apply_optimizer,
     clean_package_cache,
     release_wake_lock,
     restore_display,
     restore_optimizer,
+    trim_running_packages_memory,
 )
 from .parsers import (
     LogEvent,
@@ -127,6 +131,47 @@ def _is_any_scoped_workspace(workspace: str) -> bool:
     if not workspace:
         return False
     return "/android/data/" in workspace.replace("\\", "/").lower()
+
+
+def _normalize_workspace_key(workspace: Optional[str]) -> str:
+    raw = (workspace or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    stripped = raw.rstrip("/")
+    return stripped or "/"
+
+
+def _norm_ts(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    fval = float(value)
+    if not math.isfinite(fval):
+        return fval
+    return _normalize_epoch_seconds(fval)
+
+
+def _build_am_start_args_safe(
+    package_name: str,
+    *,
+    uri: Optional[str] = None,
+    windowing_mode: Optional[int] = None,
+    clear_task: bool = False,
+) -> list[str]:
+    kwargs: dict[str, Any] = {"uri": uri}
+    if windowing_mode is not None:
+        kwargs["windowing_mode"] = windowing_mode
+    if clear_task:
+        try:
+            params = inspect.signature(build_am_start_args).parameters.values()
+            accepts_ct = any(
+                p.name == "clear_task" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_ct = False
+        if accepts_ct:
+            kwargs["clear_task"] = True
+    return build_am_start_args(package_name, **kwargs)
 
 
 def _resolve_env_or_file_prefix(raw: str) -> tuple[bool, Optional[str]]:
@@ -205,15 +250,23 @@ class _AccountTracker:
     last_meminfo_ts: Optional[float] = None
     last_meminfo_pid: Optional[int] = None
     last_pss_kb: Optional[int] = None
+    consecutive_high_ram_samples: int = 0
     last_proc_stat: Optional[ProcStatSample] = None
     last_launch_hb_ts: Optional[float] = None
     last_launch_hb_err_code: Optional[int] = None
     last_launch_hb_err_msg: Optional[str] = None
+    last_launch_hb_err_ts: Optional[float] = None
+    last_rejoin_error_code: Optional[int] = None
+    last_handled_hb_err_key: Optional[tuple[Optional[int], Optional[float], float]] = None
     launch_error_backoff: bool = False
     pending_is_initial_launch: bool = False
     runtime_user_id: Optional[int] = None
     runtime_username: Optional[str] = None
-    pre_launch_unmatched_uids: frozenset[int] = frozenset()
+    pre_launch_unmatched_ts: dict[int, float] = field(default_factory=dict)
+    halted_by_circuit_breaker: bool = False
+    alive_since_mono: Optional[float] = None
+    deferred_cooldown_set_wall_ts: Optional[float] = None
+    deferred_cooldown_hb_ts: Optional[float] = None
 
 
 def _diff_logcat_lines(previous_lines: Sequence[str], current_lines: Sequence[str]) -> list[str]:
@@ -357,12 +410,16 @@ class WatchdogEngine:
         self._ram_cache_ttl_sec: float = 0.0 if self._is_mock_backend else 4.0
         self._ram_cache_ts: Optional[float] = None
         self._ram_cache_value: Optional[float] = None
+        self._last_ram_trim_ts: Optional[float] = None
+        self._ram_trim_count: int = 0
         self._meminfo_refresh_interval_sec: float = 0.0 if self._is_mock_backend else 15.0
         self._started_monotonic = float(self._monotonic())
         self._tick_count = 0
         self._optimizer_applied = False
         self._wake_lock_attempted = False
         self._prev_logcat_lines: list[str] = []
+        self._buffered_logcat_events: dict[str, list[LogEvent]] = {}
+        self._warned_screen_no_fg: bool = False
         self._prev_screen_digest: Optional[FrameDigest] = None
         self._consecutive_screen_frozen: int = 0
         self._local_control_queue: deque[ControlCommand] = deque(maxlen=128)
@@ -514,21 +571,38 @@ class WatchdogEngine:
         *,
         is_error_hb: bool = False,
     ) -> bool:
-        if tracker.last_launch_wall_ts is None:
+        launch_wall = tracker.last_launch_wall_ts
+        if launch_wall is None:
             return True
-        ts = float(payload.timestamp)
-        if not math.isfinite(ts):
+        ts = _norm_ts(payload.timestamp)
+        if ts is None or not math.isfinite(ts):
             return False
-        if ts > 0.0 and ts < tracker.last_launch_wall_ts:
-            return False
-        prev_ts = tracker.last_launch_hb_ts
+        prev_ts = _norm_ts(tracker.last_launch_hb_ts)
+        launch_floor = math.floor(launch_wall) - 1.0
+
+        if ts > 0.0 and ts < launch_floor:
+            # Handle ADB negative clock skew (Android clock trailing host): accept only
+            # when a pre-launch heartbeat timestamp exists and strictly advanced.
+            has_skew_advance = (
+                prev_ts is not None
+                and math.isfinite(prev_ts)
+                and prev_ts > 0.0
+                and ts > prev_ts
+                and (launch_wall - ts) <= 3600.0
+            )
+            if not has_skew_advance:
+                return False
+
         if prev_ts is not None and math.isfinite(prev_ts):
             if ts > 0.0 and prev_ts > 0.0:
                 if ts < prev_ts:
                     return False
+                # Unchanged pre-launch heartbeat sitting inside the 1s os.time() tolerance window
+                if prev_ts < launch_wall and ts <= prev_ts:
+                    return False
                 # Cross-host ADB clock skew (Android clock ahead of host clock):
                 # ignore any heartbeat timestamp at or before the pre-launch device timestamp.
-                if prev_ts > tracker.last_launch_wall_ts and ts <= prev_ts:
+                if prev_ts > launch_wall and ts <= prev_ts:
                     return False
                 if (
                     is_error_hb
@@ -545,12 +619,79 @@ class WatchdogEngine:
                 and payload.error_message == tracker.last_launch_hb_err_msg
             ):
                 return False
+
+        if is_error_hb:
+            err_ts = _norm_ts(getattr(payload, "error_timestamp", None))
+            prev_err_ts = _norm_ts(tracker.last_launch_hb_err_ts)
+            if err_ts is not None and math.isfinite(err_ts) and err_ts > 0.0:
+                if (
+                    prev_err_ts is not None
+                    and math.isfinite(prev_err_ts)
+                    and prev_err_ts > 0.0
+                    and err_ts <= prev_err_ts
+                    and payload.error_code == tracker.last_launch_hb_err_code
+                ):
+                    return False
+                if err_ts < launch_floor:
+                    err_skew_advance = (
+                        prev_err_ts is not None
+                        and math.isfinite(prev_err_ts)
+                        and prev_err_ts > 0.0
+                        and err_ts > prev_err_ts
+                        and (launch_wall - err_ts) <= 3600.0
+                    )
+                    if not err_skew_advance:
+                        return False
         return True
+
+    def _filter_post_launch_lua_events(
+        self,
+        tracker: _AccountTracker,
+        lua_events: Sequence[DetectionEvent],
+        *,
+        mono_now: float,
+    ) -> list[DetectionEvent]:
+        """Drop pre-launch stale Lua events and immediate duplicate secondary prompts."""
+        if not lua_events:
+            return []
+        launch_wall = tracker.last_launch_wall_ts
+        launch_mono = tracker.last_launch_ts
+        prev_code = tracker.last_rejoin_error_code
+        grace_sec = max(0.0, float(self.config.startup_grace_sec))
+        dedup_window = min(grace_sec, 5.0) if grace_sec > 0.0 else 0.0
+        in_dup_window = (
+            launch_mono is not None
+            and dedup_window > 0.0
+            and (mono_now - launch_mono) <= dedup_window
+        )
+
+        filtered: list[DetectionEvent] = []
+        seen_keys: set[tuple[Optional[int], int, str]] = set()
+        for ev in lua_events:
+            ev_ts = _norm_ts(ev.timestamp)
+            if ev_ts is None or not math.isfinite(ev_ts):
+                continue
+            if launch_wall is not None and ev_ts > 0.0:
+                if ev_ts < math.floor(launch_wall):
+                    continue
+                if ev_ts != math.floor(ev_ts) and ev_ts < launch_wall:
+                    continue
+            code = ev.error_code
+            if code is None and ev.message:
+                code = parse_error_code_from_message(ev.message)
+            if in_dup_window and code is not None and prev_code is not None and code == prev_code:
+                continue
+            dedup_key = (code, int(math.floor(ev_ts)) if ev_ts > 0.0 else 0, ev.kind or "")
+            if code is not None and dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            filtered.append(ev)
+        return filtered
 
     def _capture_pre_launch_state(
         self,
         tracker: _AccountTracker,
-    ) -> tuple[Optional[float], Optional[int], Optional[str], frozenset[int]]:
+    ) -> tuple[Optional[float], Optional[int], Optional[str], Optional[float], dict[int, float]]:
         with self._lock:
             acc = tracker.profile
             eff_uid, eff_uname = self._effective_identity(tracker)
@@ -560,15 +701,24 @@ class WatchdogEngine:
             user_id=eff_uid,
             username=eff_uname,
         )
-        hb_ts = float(latest_hb.timestamp) if latest_hb is not None else None
+        hb_ts = _norm_ts(latest_hb.timestamp) if latest_hb is not None else None
         hb_err_code = latest_hb.error_code if latest_hb is not None else None
         hb_err_msg = latest_hb.error_message if latest_hb is not None else None
-        pre_uids = frozenset(
-            int(hb.user_id)
-            for _, hb in self.heartbeat_store.get_unmatched_heartbeats()
-            if hb.user_id is not None and hb.user_id > 0
+        hb_err_ts = (
+            _norm_ts(getattr(latest_hb, "error_timestamp", None))
+            if latest_hb is not None
+            else None
         )
-        return hb_ts, hb_err_code, hb_err_msg, pre_uids
+        pre_unmatched_ts: dict[int, float] = {}
+        for _, hb in self.heartbeat_store.get_unmatched_heartbeats():
+            if hb.user_id is not None and hb.user_id > 0:
+                uid = int(hb.user_id)
+                uts = _norm_ts(hb.timestamp)
+                val = uts if (uts is not None and math.isfinite(uts)) else 0.0
+                prev_val = pre_unmatched_ts.get(uid)
+                if prev_val is None or val > prev_val:
+                    pre_unmatched_ts[uid] = val
+        return hb_ts, hb_err_code, hb_err_msg, hb_err_ts, pre_unmatched_ts
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return a dashboard-compatible JSON-serializable runtime snapshot."""
@@ -633,9 +783,10 @@ class WatchdogEngine:
                     "place_id": hb.place_id,
                     "job_id": hb.job_id,
                     "fps": hb.fps,
+                    "error_code": hb.error_code,
                     "timestamp": hb.timestamp,
                     "age_sec": (
-                        round(max(0.0, now_wall - float(hb.timestamp)), 2)
+                        round(max(0.0, now_wall - float(_norm_ts(hb.timestamp) or 0.0)), 2)
                         if (math.isfinite(float(hb.timestamp)) and float(hb.timestamp) > 0.0)
                         else None
                     ),
@@ -643,6 +794,18 @@ class WatchdogEngine:
                 }
                 for key, hb in self.heartbeat_store.get_unmatched_heartbeats()
             ]
+            get_unmatched_errs = getattr(self.heartbeat_store, "get_unmatched_error_events", None)
+            unmatched_errors_out: list[dict[str, Any]] = (
+                list(get_unmatched_errs()) if callable(get_unmatched_errs) else []
+            )
+            unmatched_error_count = sum(
+                int(item.get("count") or 1) for item in unmatched_errors_out
+            )
+            last_ram_trim_age_sec: Optional[float] = (
+                round(max(0.0, mono_now - self._last_ram_trim_ts), 2)
+                if self._last_ram_trim_ts is not None
+                else None
+            )
             return {
                 "ok": True,
                 "tool_name": self.config.tool_name,
@@ -651,9 +814,13 @@ class WatchdogEngine:
                 "backend_mode": self.backend.name,
                 "tick_count": self._tick_count,
                 "system_ram_percent": system_ram_percent,
+                "ram_trim_count": self._ram_trim_count,
+                "last_ram_trim_age_sec": last_ram_trim_age_sec,
                 "summary": summary,
                 "accounts": accounts_out,
                 "unmatched_heartbeats": unmatched_out,
+                "unmatched_error_events": unmatched_errors_out,
+                "unmatched_error_events_count": unmatched_error_count,
                 "events": events_out,
             }
 
@@ -809,6 +976,7 @@ class WatchdogEngine:
                         tracker.last_meminfo_ts = None
                         tracker.last_meminfo_pid = None
                         tracker.last_pss_kb = None
+                        tracker.consecutive_high_ram_samples = 0
                         tracker.status.pid = None
                     if new_profile.job_id != old_job_id:
                         tracker.status.job_id = new_profile.job_id
@@ -821,6 +989,7 @@ class WatchdogEngine:
                         tracker.next_allowed_rejoin_ts = None
                         tracker.launch_error_backoff = False
                         tracker.pending_is_initial_launch = False
+                        tracker.consecutive_high_ram_samples = 0
                         tracker.status.next_allowed_rejoin_ts = None
                     elif tracker.status.state == "disabled":
                         tracker.status.state = "initializing"
@@ -908,6 +1077,111 @@ class WatchdogEngine:
             "ok": True,
             "deleted": str(account_id).strip(),
             "persisted": self.config_path is not None,
+        }
+
+    def deploy_bridge(
+        self,
+        target_dirs: Optional[Sequence[str | Path]] = None,
+        *,
+        source_luau_path: Optional[str | Path] = None,
+        also_write_lua_ext: bool = True,
+        dry_run: bool = False,
+        fps_cap: int = 0,
+        black_screen: bool = False,
+        low_gfx: Optional[bool] = None,
+        custom_script_url: str = "",
+        account_id: str = "",
+        package_hint: str = "",
+        prompt_reconnect_click: bool = False,
+    ) -> dict[str, Any]:
+        """Render and deploy ``potato_bridge.luau`` using active engine endpoint and defaults."""
+        if isinstance(fps_cap, bool) or not isinstance(fps_cap, int) or fps_cap < 0:
+            raise ValueError(f"fps_cap must be a non-negative integer, got {fps_cap!r}")
+        if not isinstance(black_screen, bool):
+            raise ValueError("black_screen must be a boolean")
+        if low_gfx is not None and not isinstance(low_gfx, bool):
+            raise ValueError("low_gfx must be a boolean")
+        if not isinstance(prompt_reconnect_click, bool):
+            raise ValueError("prompt_reconnect_click must be a boolean")
+        if not isinstance(custom_script_url, str):
+            raise ValueError("custom_script_url must be a string")
+
+        if source_luau_path is not None:
+            template_arg: Optional[str | Path] = source_luau_path
+        else:
+            source_luau = default_bridge_source_path()
+            template_arg = source_luau if source_luau.is_file() else None
+        try:
+            read_bridge_template_text(template_arg)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise ValueError(f"Luau bridge template not found: {exc}") from exc
+
+        if isinstance(target_dirs, (str, Path)):
+            s_dir = str(target_dirs).strip()
+            resolved_dirs = [s_dir] if s_dir else []
+        elif target_dirs is not None:
+            resolved_dirs = [str(d) for d in target_dirs if str(d).strip()]
+        else:
+            with self._lock:
+                account_pkgs = list(
+                    dict.fromkeys(
+                        acc.package_name for acc in self.config.accounts if acc.package_name
+                    )
+                )
+            discovered = discover_executor_paths(
+                backend=self.backend,
+                packages=account_pkgs or None,
+            )
+            resolved_dirs = [str(d["autoexec"]) for d in discovered if d.get("autoexec")]
+
+        if not resolved_dirs:
+            return {
+                "ok": False,
+                "action": "deploy_bridge",
+                "error": "No executor Autoexecute directories found",
+                "deployed": [],
+            }
+
+        with self._lock:
+            srv_cfg = self.config.server
+            resolved_low_gfx = (
+                bool(getattr(self.config.optimizer, "lua_low_gfx", False))
+                if low_gfx is None
+                else low_gfx
+            )
+            package_accounts: dict[str, str] = {}
+            for acc in sorted(self.config.accounts, key=lambda a: (0 if not a.enabled else 1)):
+                if acc.package_name and acc.id:
+                    package_accounts[acc.package_name] = acc.id
+        if self.dashboard_server is not None:
+            endpoint = self.dashboard_server.base_url
+        else:
+            host = "127.0.0.1" if srv_cfg.host in ("0.0.0.0", "::", "") else srv_cfg.host
+            endpoint = f"http://{host}:{srv_cfg.port}"
+
+        deployed = deploy_lua_bridge(
+            template_arg,
+            resolved_dirs,
+            backend=self.backend,
+            also_write_lua_ext=bool(also_write_lua_ext),
+            dry_run=bool(dry_run),
+            http_endpoint=endpoint,
+            auth_token=srv_cfg.auth_token or "",
+            fps_cap=fps_cap,
+            black_screen=black_screen,
+            low_gfx=resolved_low_gfx,
+            custom_script_url=custom_script_url.strip(),
+            prompt_reconnect_click=prompt_reconnect_click,
+            package_accounts=package_accounts,
+            account_id=account_id,
+            package_hint=package_hint,
+        )
+        return {
+            "ok": all(bool(r.get("ok")) for r in deployed),
+            "action": "deploy_bridge",
+            "endpoint": endpoint,
+            "low_gfx": resolved_low_gfx,
+            "deployed": deployed,
         }
 
     def _dashboard_action_handler(self, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -1033,28 +1307,14 @@ class WatchdogEngine:
             }
 
         if act == "deploy_bridge":
-            source_luau = default_bridge_source_path()
-            template_arg: Optional[Path] = source_luau if source_luau.is_file() else None
-            try:
-                read_bridge_template_text(template_arg)
-            except (FileNotFoundError, OSError, ValueError) as exc:
-                raise ValueError(f"Luau bridge template not found: {exc}") from exc
-
             raw_dirs = body.get("target_dirs")
+            target_dirs_arg: Optional[list[str]]
             if isinstance(raw_dirs, str):
-                target_dirs = [raw_dirs] if raw_dirs.strip() else []
+                target_dirs_arg = [raw_dirs] if raw_dirs.strip() else []
             elif isinstance(raw_dirs, list):
-                target_dirs = [str(d) for d in raw_dirs if str(d).strip()]
+                target_dirs_arg = [str(d) for d in raw_dirs if str(d).strip()]
             else:
-                with self._lock:
-                    account_pkgs = list(
-                        dict.fromkeys(acc.package_name for acc in self.config.accounts if acc.package_name)
-                    )
-                discovered = discover_executor_paths(
-                    backend=self.backend,
-                    packages=account_pkgs or None,
-                )
-                target_dirs = [str(d["autoexec"]) for d in discovered if d.get("autoexec")]
+                target_dirs_arg = None
 
             dry_run = bool(body.get("dry_run", False))
             both_ext = bool(body.get("both_ext", True))
@@ -1079,6 +1339,10 @@ class WatchdogEngine:
             else:
                 black_screen = raw_black_screen
 
+            raw_low_gfx = body.get("low_gfx")
+            if raw_low_gfx is not None and not isinstance(raw_low_gfx, bool):
+                raise ValueError("low_gfx must be a boolean")
+
             raw_script_url = body.get("custom_script_url", "")
             if raw_script_url is None:
                 custom_script_url = ""
@@ -1087,40 +1351,15 @@ class WatchdogEngine:
             else:
                 custom_script_url = raw_script_url.strip()
 
-            if not target_dirs:
-                return {
-                    "ok": False,
-                    "action": "deploy_bridge",
-                    "error": "No executor Autoexecute directories found",
-                    "deployed": [],
-                }
-
-            with self._lock:
-                srv_cfg = self.config.server
-            if self.dashboard_server is not None:
-                endpoint = self.dashboard_server.base_url
-            else:
-                host = "127.0.0.1" if srv_cfg.host in ("0.0.0.0", "::", "") else srv_cfg.host
-                endpoint = f"http://{host}:{srv_cfg.port}"
-
-            deployed = deploy_lua_bridge(
-                template_arg,
-                target_dirs,
-                backend=self.backend,
+            return self.deploy_bridge(
+                target_dirs_arg,
                 also_write_lua_ext=both_ext,
                 dry_run=dry_run,
-                http_endpoint=endpoint,
-                auth_token=srv_cfg.auth_token or "",
                 fps_cap=fps_cap,
                 black_screen=black_screen,
+                low_gfx=raw_low_gfx,
                 custom_script_url=custom_script_url,
             )
-            return {
-                "ok": all(bool(r.get("ok")) for r in deployed),
-                "action": "deploy_bridge",
-                "endpoint": endpoint,
-                "deployed": deployed,
-            }
 
         raise ValueError(f"Unsupported dashboard action: {action!r}")
 
@@ -1179,17 +1418,24 @@ class WatchdogEngine:
                     tracker.next_allowed_rejoin_ts = None
                     tracker.launch_error_backoff = False
                     tracker.pending_is_initial_launch = False
+                    tracker.consecutive_high_ram_samples = 0
                     st.next_allowed_rejoin_ts = None
                 elif action == "resume":
                     st.paused = False
                     st.halted = False
                     st.halt_reason = None
                     st.consecutive_failures = 0
+                    tracker.halted_by_circuit_breaker = False
                     tracker.pending_decision = None
                     tracker.pending_event = None
                     tracker.next_allowed_rejoin_ts = None
+                    tracker.deferred_cooldown_set_wall_ts = None
+                    tracker.deferred_cooldown_hb_ts = None
                     tracker.launch_error_backoff = False
                     tracker.pending_is_initial_launch = False
+                    tracker.consecutive_high_ram_samples = 0
+                    tracker.last_handled_hb_err_key = None
+                    tracker.last_rejoin_error_code = None
                     st.next_allowed_rejoin_ts = None
                     st.state = "monitoring" if tracker.profile.enabled else "disabled"
                     st.last_action = "resume"
@@ -1198,11 +1444,17 @@ class WatchdogEngine:
                     st.halted = False
                     st.halt_reason = None
                     st.consecutive_failures = 0
+                    tracker.halted_by_circuit_breaker = False
                     tracker.pending_decision = None
                     tracker.pending_event = None
                     tracker.next_allowed_rejoin_ts = None
+                    tracker.deferred_cooldown_set_wall_ts = None
+                    tracker.deferred_cooldown_hb_ts = None
                     tracker.launch_error_backoff = False
                     tracker.pending_is_initial_launch = False
+                    tracker.consecutive_high_ram_samples = 0
+                    tracker.last_handled_hb_err_key = None
+                    tracker.last_rejoin_error_code = None
                     st.next_allowed_rejoin_ts = None
                     tracker.pending_rejoin_now = True
                     st.last_action = "rejoin_now"
@@ -1217,6 +1469,12 @@ class WatchdogEngine:
         grouped: dict[str, list[LogEvent]] = {pkg: [] for pkg in enabled_packages}
         if not enabled_packages or not self.backend.can_force_stop:
             return grouped
+
+        with self._lock:
+            for pkg in list(self._buffered_logcat_events.keys()):
+                buffered = self._buffered_logcat_events.pop(pkg, [])
+                if pkg in grouped and buffered:
+                    grouped[pkg].extend(buffered)
 
         try:
             raw_logcat = self.backend.read_logcat(lines=250)
@@ -1259,13 +1517,46 @@ class WatchdogEngine:
                 grouped[only_pkg].append(ev)
         return grouped
 
-    def _snapshot_logcat_cursor(self) -> None:
-        """Advance logcat cursor to current buffer head after recovery launches."""
+    def _snapshot_logcat_cursor(
+        self,
+        *,
+        sibling_packages: Optional[set[str]] = None,
+        pid_to_packages: Optional[Mapping[int, Sequence[str]]] = None,
+    ) -> None:
+        """Advance logcat cursor after launches while preserving sibling clones' critical lines."""
         if not self.backend.can_force_stop:
             return
         try:
             raw_logcat = self.backend.read_logcat(lines=250)
-            self._prev_logcat_lines = [line for line in raw_logcat.splitlines() if line.strip()][-500:]
+            current_lines = [line for line in raw_logcat.splitlines() if line.strip()]
+            if self._prev_logcat_lines and sibling_packages:
+                new_lines = _diff_logcat_lines(self._prev_logcat_lines, current_lines)
+                if new_lines:
+                    events = parse_logcat_events("\n".join(new_lines), package_name=None)
+                    with self._lock:
+                        for ev in events:
+                            if ev.kind not in _CRITICAL_LOGCAT_KINDS:
+                                continue
+                            targets: list[str] = []
+                            if ev.package_name and ev.package_name in sibling_packages:
+                                targets = [ev.package_name]
+                            else:
+                                ev_pid = ev.pid
+                                if ev_pid is None and ev.raw_line:
+                                    time_match = _LOGCAT_TIME_PID_RE.match(ev.raw_line)
+                                    if time_match:
+                                        ev_pid = int(time_match.group(1))
+                                if ev_pid is not None and pid_to_packages:
+                                    targets = [
+                                        pkg
+                                        for pkg in pid_to_packages.get(ev_pid, ())
+                                        if pkg in sibling_packages
+                                    ]
+                            for pkg in targets:
+                                buf = self._buffered_logcat_events.setdefault(pkg, [])
+                                if len(buf) < 50:
+                                    buf.append(ev)
+            self._prev_logcat_lines = current_lines[-500:]
         except Exception:
             pass
 
@@ -1274,10 +1565,11 @@ class WatchdogEngine:
         enabled_trackers: Sequence[_AccountTracker],
         mono_now: float,
     ) -> None:
-        by_cookie: dict[str, list[_AccountTracker]] = {}
+        by_cookie: dict[str, list[tuple[_AccountTracker, int]]] = {}
         for tracker in enabled_trackers:
             acc = tracker.profile
-            if acc.user_id is None or acc.user_id <= 0:
+            eff_uid, _ = self._effective_identity(tracker)
+            if eff_uid is None or eff_uid <= 0:
                 continue
             if (
                 tracker.last_presence_check_ts is not None
@@ -1287,23 +1579,22 @@ class WatchdogEngine:
             cookie = resolve_cookie_ref(acc.cookie_env_or_ref)
             if not cookie:
                 continue
-            by_cookie.setdefault(cookie, []).append(tracker)
+            by_cookie.setdefault(cookie, []).append((tracker, int(eff_uid)))
 
         for cookie, group in by_cookie.items():
-            user_ids = [int(t.profile.user_id) for t in group if t.profile.user_id is not None]
-            for tracker in group:
+            user_ids = list(dict.fromkeys(uid for _, uid in group))
+            for tracker, _ in group:
                 tracker.last_presence_check_ts = mono_now
             try:
                 presences = self.presence_client.get_presences(user_ids, cookie)
-                for tracker in group:
-                    uid = int(tracker.profile.user_id)  # type: ignore[arg-type]
+                for tracker, uid in group:
                     if uid in presences:
                         tracker.last_presence = presences[uid]
             except AuthInvalidError as exc:
                 LOGGER.warning("Presence auth failed (401): %s", exc)
                 with self._lock:
                     auto_rotate = bool(getattr(self.config, "auto_rotate_cookie", True))
-                for tracker in group:
+                for tracker, _ in group:
                     tracker.last_presence = None
                     if auto_rotate and tracker.profile.backup_cookies_file:
                         rot_ok, _, rot_err = self._attempt_backup_cookie_failover(
@@ -1449,6 +1740,106 @@ class WatchdogEngine:
 
                 self.heartbeat_store.record_heartbeat(payload)
 
+    def _persist_bound_identity(
+        self,
+        account_id: str,
+        *,
+        user_id: int,
+        username: Optional[str],
+    ) -> bool:
+        """Best-effort persist auto-bound ``user_id``/``username`` to ``self.config_path``."""
+        cfg_path = self.config_path
+        if cfg_path is None:
+            return False
+        try:
+            if not cfg_path.is_file():
+                return False
+        except OSError:
+            return False
+
+        try:
+            with self._config_write_lock:
+                with self._lock:
+                    tracker = self._trackers.get(account_id)
+                    if tracker is None:
+                        return False
+                    prof = tracker.profile
+                    need_uid = prof.user_id is None or prof.user_id <= 0
+                    need_uname = bool(username) and not (prof.username and prof.username.strip())
+                    if not need_uid and not need_uname:
+                        return False
+                    cfg_dict = config_to_dict(self.config)
+                changed = False
+                for item in cfg_dict.get("accounts") or []:
+                    if not isinstance(item, dict) or item.get("id") != account_id:
+                        continue
+                    cur_uid = item.get("user_id")
+                    if cur_uid is None or (isinstance(cur_uid, int) and cur_uid <= 0):
+                        item["user_id"] = int(user_id)
+                        changed = True
+                    cur_uname = item.get("username")
+                    if username and not (isinstance(cur_uname, str) and cur_uname.strip()):
+                        item["username"] = username
+                        changed = True
+                    break
+                if not changed:
+                    return False
+                new_cfg = config_from_dict(cfg_dict)
+                validate_config(new_cfg)
+                save_config(new_cfg, cfg_path)
+                with self._lock:
+                    updated_prof = next(
+                        (a for a in new_cfg.accounts if a.id == account_id),
+                        None,
+                    )
+                    if updated_prof is not None and account_id in self._trackers:
+                        self.config = new_cfg
+                        self._trackers[account_id].profile = updated_prof
+                LOGGER.info(
+                    "Persisted auto-bound identity user_id=%s username=%s for %s to %s",
+                    user_id,
+                    username or "",
+                    account_id,
+                    cfg_path,
+                )
+                return True
+        except Exception as exc:
+            LOGGER.debug("Best-effort persist bound identity failed for %s: %s", account_id, exc)
+            return False
+
+    def _should_defer_unbound_shared_launch(
+        self,
+        tracker: _AccountTracker,
+        all_trackers: Sequence[_AccountTracker],
+        mono_now: float,
+    ) -> bool:
+        """Gate initial launch to 1 unbound shared-workspace clone at a time until bound or timeout."""
+        with self._lock:
+            acc = tracker.profile
+            ws_key = _normalize_workspace_key(acc.executor_workspace)
+            if not ws_key or _is_any_scoped_workspace(ws_key) or _is_scoped_workspace(ws_key, acc.package_name):
+                return False
+            if self._effective_identity(tracker) != (None, None):
+                return False
+            if tracker.status.last_heartbeat_ts is not None:
+                return False
+
+            bind_window = min(max(float(self.config.startup_grace_sec), 30.0), 60.0)
+            for peer in all_trackers:
+                if peer.profile.id == acc.id:
+                    continue
+                if not peer.profile.enabled or peer.status.paused or peer.status.halted:
+                    continue
+                if _normalize_workspace_key(peer.profile.executor_workspace) != ws_key:
+                    continue
+                if self._effective_identity(peer) != (None, None):
+                    continue
+                if peer.status.last_heartbeat_ts is not None:
+                    continue
+                if peer.last_launch_ts is not None and (mono_now - peer.last_launch_ts) < bind_window:
+                    return True
+            return False
+
     def _try_bind_unmatched_heartbeats(
         self,
         enabled_trackers: Sequence[_AccountTracker],
@@ -1481,29 +1872,46 @@ class WatchdogEngine:
         cand = awaiting_unbound[0]
         with self._lock:
             launch_wall = cand.last_launch_wall_ts
-            pre_uids = cand.pre_launch_unmatched_uids
+            pre_ts_map = dict(cand.pre_launch_unmatched_ts)
             hb_timeout = float(cand.profile.heartbeat_timeout_sec)
             cand_id = cand.profile.id
         if launch_wall is None:
             return
 
+        launch_floor = math.floor(launch_wall) - 1.0
         unmatched = get_unmatched()
         new_by_uid: dict[int, HeartbeatPayload] = {}
         for _key, hb in unmatched:
             if hb.user_id is None or hb.user_id <= 0:
                 continue
             uid = int(hb.user_id)
-            if uid in pre_uids:
+            ts = _norm_ts(hb.timestamp)
+            if ts is None or not math.isfinite(ts) or ts <= 0.0:
                 continue
-            ts = float(hb.timestamp)
+            pre_ts = pre_ts_map.get(uid)
+            if pre_ts is not None and ts <= pre_ts:
+                continue
             recv = float(hb.received_at) if hb.received_at is not None else 0.0
-            if not math.isfinite(ts):
-                continue
-            is_post = (ts >= launch_wall) or (math.isfinite(recv) and recv >= launch_wall)
-            is_fresh = ts > 0.0 and (wall_now - ts) <= hb_timeout
+            is_file_hb = "file" in (hb.source or "").lower()
+            skew_advanced = (
+                pre_ts is not None
+                and ts > pre_ts
+                and (launch_wall - ts) <= 3600.0
+            )
+            if is_file_hb:
+                # Workspace file reads refresh received_at every tick; trust payload timestamp only.
+                is_post = (ts >= launch_floor) or skew_advanced
+            else:
+                is_post = (
+                    (ts >= launch_floor)
+                    or skew_advanced
+                    or (pre_ts is None and math.isfinite(recv) and recv >= launch_wall)
+                )
+            is_fresh = (wall_now - ts) <= hb_timeout
             if is_post and (is_fresh or hb.error_code is not None):
                 prev_hb = new_by_uid.get(uid)
-                if prev_hb is None or ts >= float(prev_hb.timestamp):
+                prev_hb_ts = float(_norm_ts(prev_hb.timestamp) or 0.0) if prev_hb is not None else 0.0
+                if prev_hb is None or ts >= prev_hb_ts:
                     new_by_uid[uid] = hb
 
         if len(new_by_uid) != 1:
@@ -1517,10 +1925,15 @@ class WatchdogEngine:
         )
         if bind_fn(cand_id, user_id=bound_uid, username=bound_uname):
             with self._lock:
-                if cand.profile.user_id is None:
+                if cand.profile.user_id is None or cand.profile.user_id <= 0:
                     cand.runtime_user_id = bound_uid
                 if not (cand.profile.username and cand.profile.username.strip()):
                     cand.runtime_username = bound_uname
+            self._persist_bound_identity(
+                cand_id,
+                user_id=bound_uid,
+                username=bound_uname,
+            )
 
     def _sample_processes_batch(
         self,
@@ -1542,6 +1955,12 @@ class WatchdogEngine:
         mem_interval = self._meminfo_refresh_interval_sec
         with self._lock:
             trackers_by_id = {acc.id: self._trackers.get(acc.id) for acc in accounts}
+            raw_max_ram = getattr(self.config.optimizer, "max_account_ram_mb", 0)
+            max_ram_mb = (
+                raw_max_ram
+                if isinstance(raw_max_ram, int) and not isinstance(raw_max_ram, bool) and raw_max_ram > 0
+                else 0
+            )
 
         mem_pkgs_needed: set[str] = set()
         if self.backend.can_force_stop:
@@ -1579,7 +1998,26 @@ class WatchdogEngine:
         for acc in accounts:
             tr = trackers_by_id.get(acc.id)
             if batch_data is not None:
-                entry = batch_data.get(acc.package_name) or {}
+                if acc.package_name not in batch_data:
+                    # Unconfirmed package omitted due to partial batch timeout: preserve prior state
+                    # instead of falsely reporting pids=[] (process_died).
+                    prev_pid = tr.status.pid if tr is not None else None
+                    prev_alive = bool(
+                        tr is not None and (prev_pid is not None or tr.ever_seen_running)
+                    )
+                    prev_fg = tr.status.in_foreground if tr is not None else None
+                    prev_pss = tr.last_pss_kb if tr is not None else None
+                    if tr is not None:
+                        tr.last_proc_stat = None
+                    LOGGER.debug(
+                        "sample_processes_batch omitted %s (partial timeout); keeping prior alive=%s pid=%s",
+                        acc.package_name,
+                        prev_alive,
+                        prev_pid,
+                    )
+                    results[acc.id] = (prev_alive, prev_pid, prev_fg, None, prev_pss)
+                    continue
+                entry = batch_data[acc.package_name] or {}
                 pids = entry.get("pids") or []
                 mem_raw = entry.get("meminfo") or ""
                 stat_raw_1 = entry.get("stat")
@@ -1600,6 +2038,7 @@ class WatchdogEngine:
                     tr.last_meminfo_ts = None
                     tr.last_meminfo_pid = None
                     tr.last_pss_kb = None
+                    tr.consecutive_high_ram_samples = 0
                 fg = False if self.config.check_foreground else None
                 results[acc.id] = (False, None, fg, None, None)
                 continue
@@ -1610,33 +2049,54 @@ class WatchdogEngine:
                 in_fg = bool(parse_resumed_activity(resumed_raw, acc.package_name))
 
             pss_kb: Optional[int] = None
+            fresh_pss_collected = False
+            prev_mem_pid = tr.last_meminfo_pid if tr is not None else None
             if self.backend.can_force_stop:
                 if acc.package_name in mem_pkgs_needed:
+                    parsed_pss_kb: Optional[int] = None
                     if mem_raw:
-                        pss_kb = parse_meminfo_kb(mem_raw).total_pss_kb
+                        parsed_pss_kb = parse_meminfo_kb(mem_raw).total_pss_kb
+                    pss_kb = parsed_pss_kb
                     if tr is not None:
-                        if (
-                            pss_kb is None
-                            and mem_interval > 0.0
-                            and tr.last_meminfo_pid == pid
+                        if parsed_pss_kb is not None:
+                            fresh_pss_collected = True
+                            tr.last_pss_kb = parsed_pss_kb
+                        elif (
+                            mem_interval > 0.0
+                            and prev_mem_pid == pid
                             and tr.last_pss_kb is not None
                         ):
                             pss_kb = tr.last_pss_kb
                         else:
-                            tr.last_pss_kb = pss_kb
+                            tr.last_pss_kb = None
                         tr.last_meminfo_ts = now_mono
                         tr.last_meminfo_pid = pid
-                elif tr is not None and tr.last_meminfo_pid == pid:
+                elif tr is not None and prev_mem_pid == pid:
                     pss_kb = tr.last_pss_kb
                 else:
                     # Process restarted with a new PID between throttled meminfo intervals
                     fresh_mem = self.backend.get_meminfo(acc.package_name)
-                    if fresh_mem:
-                        pss_kb = parse_meminfo_kb(fresh_mem).total_pss_kb
+                    parsed_pss_kb = parse_meminfo_kb(fresh_mem).total_pss_kb if fresh_mem else None
+                    pss_kb = parsed_pss_kb
+                    if parsed_pss_kb is not None:
+                        fresh_pss_collected = True
                     if tr is not None:
                         tr.last_meminfo_ts = now_mono
                         tr.last_meminfo_pid = pid
-                        tr.last_pss_kb = pss_kb
+                        tr.last_pss_kb = parsed_pss_kb
+
+                if tr is not None:
+                    with self._lock:
+                        if max_ram_mb <= 0:
+                            tr.consecutive_high_ram_samples = 0
+                        else:
+                            if prev_mem_pid is not None and prev_mem_pid != pid:
+                                tr.consecutive_high_ram_samples = 0
+                            if fresh_pss_collected and pss_kb is not None:
+                                if (pss_kb / 1024.0) >= max_ram_mb:
+                                    tr.consecutive_high_ram_samples += 1
+                                else:
+                                    tr.consecutive_high_ram_samples = 0
 
             if stat_raw_1:
                 try:
@@ -1766,10 +2226,15 @@ class WatchdogEngine:
 
         # 2. Immediate Lua ErrorEvent(s) or error embedded in heartbeat
         # Prioritize halting codes (e.g. 280/523/524/770/773 or permanent ban) over transient ones.
-        if use_heartbeat and lua_events:
+        filtered_lua_events = (
+            self._filter_post_launch_lua_events(tracker, lua_events, mono_now=mono_now)
+            if (use_heartbeat and lua_events)
+            else []
+        )
+        if use_heartbeat and filtered_lua_events:
             chosen_lua: Optional[DetectionEvent] = None
             chosen_dec: Optional[RecoveryDecision] = None
-            for lua_ev in lua_events:
+            for lua_ev in filtered_lua_events:
                 code = lua_ev.error_code
                 if code is None and lua_ev.message:
                     code = parse_error_code_from_message(lua_ev.message)
@@ -1794,27 +2259,55 @@ class WatchdogEngine:
                 return chosen_lua, chosen_dec, False
 
         if use_heartbeat and hb_eval.status == "error_reported" and hb_eval.payload is not None:
-            if self._is_post_launch_heartbeat(tracker, hb_eval.payload, is_error_hb=True):
-                ev = DetectionEvent(
-                    kind="heartbeat_error",
-                    account_id=acc.id,
-                    package_name=acc.package_name,
-                    error_code=hb_eval.error_code,
-                    message=hb_eval.error_message or "Lua heartbeat reported an error",
-                    source=hb_eval.payload.source,
-                    timestamp=wall_now,
+            is_pre_startup_stale_error = (
+                tracker.last_launch_wall_ts is None
+                and not tracker.ever_seen_running
+                and (
+                    (
+                        hb_eval.age_sec is not None
+                        and hb_eval.age_sec > float(acc.heartbeat_timeout_sec)
+                    )
+                    or (self.backend.can_read_proc and not alive)
                 )
-                dec = evaluate_recovery(
-                    error_code=hb_eval.error_code,
-                    event_kind="lua_error",
-                    message=ev.message,
-                    consecutive_failures=st.consecutive_failures,
-                    account_id=acc.id,
-                    max_rejoins_per_hour=acc.max_rejoins_per_hour,
-                    circuit_breaker=self.circuit_breaker,
-                    now=mono_now,
+            )
+            if not is_pre_startup_stale_error and self._is_post_launch_heartbeat(
+                tracker, hb_eval.payload, is_error_hb=True
+            ):
+                hb_ts_norm = float(_norm_ts(hb_eval.payload.timestamp) or 0.0)
+                hb_err_ts_norm = _norm_ts(getattr(hb_eval.payload, "error_timestamp", None))
+                hb_err_key = (hb_eval.error_code, hb_err_ts_norm, hb_ts_norm)
+                prev_key = tracker.last_handled_hb_err_key
+                same_err_incident = prev_key is not None and (
+                    prev_key == hb_err_key
+                    or (
+                        hb_err_ts_norm is not None
+                        and hb_err_ts_norm > 0.0
+                        and prev_key[0] == hb_eval.error_code
+                        and prev_key[1] == hb_err_ts_norm
+                    )
                 )
-                return ev, dec, False
+                if not same_err_incident:
+                    ev = DetectionEvent(
+                        kind="heartbeat_error",
+                        account_id=acc.id,
+                        package_name=acc.package_name,
+                        error_code=hb_eval.error_code,
+                        message=hb_eval.error_message or "Lua heartbeat reported an error",
+                        source=hb_eval.payload.source,
+                        timestamp=wall_now,
+                        details={"_hb_err_key": hb_err_key},
+                    )
+                    dec = evaluate_recovery(
+                        error_code=hb_eval.error_code,
+                        event_kind="lua_error",
+                        message=ev.message,
+                        consecutive_failures=st.consecutive_failures,
+                        account_id=acc.id,
+                        max_rejoins_per_hour=acc.max_rejoins_per_hour,
+                        circuit_breaker=self.circuit_breaker,
+                        now=mono_now,
+                    )
+                    return ev, dec, False
 
         # 3. Critical logcat events (FLog::Network disconnect, lmkd, WIN DEATH, SIGSEGV, etc.)
         top_log = _priority_log_event(log_events)
@@ -1988,7 +2481,9 @@ class WatchdogEngine:
 
         # 7. CPU freeze outside grace (when heartbeat missing/stale or sustained >=2 ticks)
         heartbeat_expected = use_heartbeat and (
-            bool(getattr(acc, "require_heartbeat", False)) or (st.last_heartbeat_ts is not None)
+            bool(getattr(acc, "require_heartbeat", False))
+            or (st.last_heartbeat_ts is not None)
+            or (tracker.runtime_user_id is not None)
         )
         if cpu_frozen and (
             (use_heartbeat and effective_hb_status == "stale")
@@ -2363,7 +2858,7 @@ class WatchdogEngine:
                         }
                     )
                     return uri, resolved.game_instance_id
-            except RobloxApiError as exc:
+            except (RobloxApiError, ValueError) as exc:
                 LOGGER.debug("ShareLinkResolver fallback for %s: %s", acc.id, exc)
 
         return build_roblox_uri(acc), acc.job_id if acc.join_mode == JoinMode.JOB_ID else None
@@ -2575,29 +3070,103 @@ class WatchdogEngine:
             return True
         return False
 
+    @staticmethod
+    def _is_unknown_am_option_error(res: Any) -> bool:
+        if getattr(res, "timed_out", False):
+            return False
+        if getattr(res, "ok", True):
+            return False
+        combined = (
+            f"{getattr(res, 'stderr', '') or ''}\n{getattr(res, 'stdout', '') or ''}"
+        ).lower()
+        return (
+            "unknown option" in combined
+            or "unrecognized option" in combined
+            or "unknown flag" in combined
+        )
+
+    def _force_stop_with_warning(self, package_name: str, *, context: str = "") -> None:
+        res = self.backend.force_stop(package_name)
+        if res is False:
+            LOGGER.warning(
+                "force_stop(%s) failed%s (returned False)",
+                package_name,
+                f" during {context}" if context else "",
+            )
+        elif res is not None and hasattr(res, "ok") and not res.ok:
+            detail = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+            LOGGER.warning(
+                "force_stop(%s) failed%s (rc=%s): %s",
+                package_name,
+                f" during {context}" if context else "",
+                getattr(res, "returncode", "?"),
+                detail or "no output",
+            )
+
     def _launch_with_freeform_fallback(
         self,
         package_name: str,
         *,
         uri: Optional[str],
         use_freeform: bool,
+        clear_task: bool = False,
     ) -> tuple[CommandResult, Optional[int], bool]:
         if use_freeform:
-            args = build_am_start_args(package_name, uri=uri, windowing_mode=5)
+            args = _build_am_start_args_safe(
+                package_name,
+                uri=uri,
+                windowing_mode=5,
+                clear_task=clear_task,
+            )
             res = self.backend.start_intent(args)
+            if clear_task and self._is_unknown_am_option_error(res):
+                combined = (
+                    f"{getattr(res, 'stderr', '') or ''}\n{getattr(res, 'stdout', '') or ''}"
+                ).lower()
+                if "windowing" not in combined:
+                    LOGGER.debug(
+                        "clear_task flag rejected by am for %s; retrying freeform launch without clear_task.",
+                        package_name,
+                    )
+                    args_no_ct = _build_am_start_args_safe(
+                        package_name,
+                        uri=uri,
+                        windowing_mode=5,
+                        clear_task=False,
+                    )
+                    res = self.backend.start_intent(args_no_ct)
+                    clear_task = False
             if self._is_windowing_mode_error(res):
                 LOGGER.warning(
                     "Freeform --windowingMode 5 rejected for %s (%s); falling back to standard launch.",
                     package_name,
                     (res.stderr or res.stdout).strip(),
                 )
-                fallback_args = build_am_start_args(package_name, uri=uri)
+                fallback_args = _build_am_start_args_safe(
+                    package_name,
+                    uri=uri,
+                    clear_task=clear_task,
+                )
                 fallback_res = self.backend.start_intent(fallback_args)
+                if clear_task and self._is_unknown_am_option_error(fallback_res):
+                    fallback_res = self.backend.start_intent(
+                        _build_am_start_args_safe(package_name, uri=uri, clear_task=False)
+                    )
                 return fallback_res, None, True
             return res, 5, False
 
-        args = build_am_start_args(package_name, uri=uri)
-        return self.backend.start_intent(args), None, False
+        args = _build_am_start_args_safe(package_name, uri=uri, clear_task=clear_task)
+        res = self.backend.start_intent(args)
+        if clear_task and self._is_unknown_am_option_error(res):
+            LOGGER.debug(
+                "clear_task flag rejected by am for %s (%s); retrying without clear_task.",
+                package_name,
+                (res.stderr or res.stdout).strip(),
+            )
+            res = self.backend.start_intent(
+                _build_am_start_args_safe(package_name, uri=uri, clear_task=False)
+            )
+        return res, None, False
 
     def open_all_tabs(
         self,
@@ -2686,9 +3255,13 @@ class WatchdogEngine:
             if self._stop_event.is_set():
                 break
 
-            pre_hb_ts, pre_hb_err_code, pre_hb_err_msg, pre_uids = self._capture_pre_launch_state(
-                tracker
-            )
+            (
+                pre_hb_ts,
+                pre_hb_err_code,
+                pre_hb_err_msg,
+                pre_hb_err_ts,
+                pre_unmatched_ts,
+            ) = self._capture_pre_launch_state(tracker)
             launch_res, used_wmode, used_fallback = self._launch_with_freeform_fallback(
                 acc.package_name,
                 uri=uri,
@@ -2712,7 +3285,14 @@ class WatchdogEngine:
                     tracker.last_launch_hb_ts = pre_hb_ts
                     tracker.last_launch_hb_err_code = pre_hb_err_code
                     tracker.last_launch_hb_err_msg = pre_hb_err_msg
-                    tracker.pre_launch_unmatched_uids = pre_uids
+                    tracker.last_launch_hb_err_ts = pre_hb_err_ts
+                    tracker.last_rejoin_error_code = None
+                    tracker.last_handled_hb_err_key = None
+                    tracker.pre_launch_unmatched_ts = dict(pre_unmatched_ts)
+                    tracker.halted_by_circuit_breaker = False
+                    tracker.alive_since_mono = None
+                    tracker.deferred_cooldown_set_wall_ts = None
+                    tracker.deferred_cooldown_hb_ts = None
                     if self.backend.can_read_proc:
                         tracker.ever_seen_running = True
                     tracker.last_presence = None
@@ -2728,6 +3308,7 @@ class WatchdogEngine:
                     tracker.last_meminfo_ts = None
                     tracker.last_meminfo_pid = None
                     tracker.last_pss_kb = None
+                    tracker.consecutive_high_ram_samples = 0
 
                     st.last_launch_ts = launched_wall
                     st.next_allowed_rejoin_ts = None
@@ -2808,9 +3389,13 @@ class WatchdogEngine:
                 st.halt_reason = halt_reason
                 st.state = "halted"
                 st.next_allowed_rejoin_ts = None
+                tracker.halted_by_circuit_breaker = True
+                tracker.alive_since_mono = None
                 tracker.pending_decision = None
                 tracker.pending_event = None
                 tracker.next_allowed_rejoin_ts = None
+                tracker.deferred_cooldown_set_wall_ts = None
+                tracker.deferred_cooldown_hb_ts = None
                 tracker.launch_error_backoff = False
                 tracker.pending_is_initial_launch = False
             else:
@@ -2821,11 +3406,13 @@ class WatchdogEngine:
                     factor=2.0,
                     jitter_ratio=0.0,
                 )
+                tracker.alive_since_mono = None
                 tracker.pending_decision = decision
                 tracker.pending_event = event
                 tracker.pending_is_initial_launch = is_initial_launch
                 tracker.launch_error_backoff = True
                 tracker.next_allowed_rejoin_ts = launched_mono + retry_delay
+                tracker.deferred_cooldown_set_wall_ts = launched_wall
                 st.next_allowed_rejoin_ts = launched_wall + retry_delay
                 st.state = "error"
 
@@ -2870,14 +3457,27 @@ class WatchdogEngine:
             prev_cookie_ref = acc.cookie_env_or_ref
         cookie = resolve_cookie_ref(prev_cookie_ref)
 
-        auth_halt_msg = self._maybe_verify_or_inject_cookie(
-            acc,
-            decision,
-            cookie,
-            tracker=tracker,
-            error_code=event.error_code,
-            wall_now=wall_now,
-        )
+        if (
+            decision.action == RecoveryAction.CHECK_COOKIE_AUTH
+            and not cookie
+            and not acc.backup_cookies_file
+        ):
+            LOGGER.warning(
+                "Error %s auth check skipped for cookieless account %s (%s); rejoining with backoff instead of halting.",
+                event.error_code if event.error_code is not None else 610,
+                acc.id,
+                acc.package_name,
+            )
+            auth_halt_msg: Optional[str] = None
+        else:
+            auth_halt_msg = self._maybe_verify_or_inject_cookie(
+                acc,
+                decision,
+                cookie,
+                tracker=tracker,
+                error_code=event.error_code,
+                wall_now=wall_now,
+            )
         with self._lock:
             acc = tracker.profile
             if acc.id not in self._trackers or not acc.enabled:
@@ -2894,9 +3494,12 @@ class WatchdogEngine:
                 st.last_error_message = auth_halt_msg
                 st.next_allowed_rejoin_ts = None
                 st.updated_at = wall_now
+                tracker.halted_by_circuit_breaker = False
                 tracker.pending_decision = None
                 tracker.pending_event = None
                 tracker.next_allowed_rejoin_ts = None
+                tracker.deferred_cooldown_set_wall_ts = None
+                tracker.deferred_cooldown_hb_ts = None
                 tracker.launch_error_backoff = False
                 tracker.pending_is_initial_launch = False
                 rj_hour = st.rejoins_last_hour
@@ -2924,7 +3527,7 @@ class WatchdogEngine:
             st.last_action = decision.action.value
 
         if decision.force_stop and self.backend.can_force_stop:
-            self.backend.force_stop(acc.package_name)
+            self._force_stop_with_warning(acc.package_name, context="rejoin")
             if decision.clean_cache:
                 try:
                     cache_res = clean_package_cache(self.backend, acc.package_name)
@@ -2971,13 +3574,19 @@ class WatchdogEngine:
                 return False
             acc = tracker.profile
 
-        pre_hb_ts, pre_hb_err_code, pre_hb_err_msg, pre_uids = self._capture_pre_launch_state(
-            tracker
-        )
+        (
+            pre_hb_ts,
+            pre_hb_err_code,
+            pre_hb_err_msg,
+            pre_hb_err_ts,
+            pre_unmatched_ts,
+        ) = self._capture_pre_launch_state(tracker)
+        use_clear_task = (not is_initial_launch) and (not self.backend.can_force_stop)
         launch_res, _used_wmode, _used_fb = self._launch_with_freeform_fallback(
             acc.package_name,
             uri=uri,
             use_freeform=use_freeform,
+            clear_task=use_clear_task,
         )
         launched_mono = float(self._monotonic())
         launched_wall = float(self._clock())
@@ -3007,13 +3616,27 @@ class WatchdogEngine:
             )
             return False
 
+        rejoin_err_code: Optional[int] = None
+        if not is_initial_launch:
+            rejoin_err_code = event.error_code
+            if rejoin_err_code is None and decision.error_code is not None:
+                rejoin_err_code = decision.error_code
+            if rejoin_err_code is None and event.message:
+                rejoin_err_code = parse_error_code_from_message(event.message)
+
         with self._lock:
             tracker.last_launch_ts = launched_mono
             tracker.last_launch_wall_ts = launched_wall
             tracker.last_launch_hb_ts = pre_hb_ts
             tracker.last_launch_hb_err_code = pre_hb_err_code
             tracker.last_launch_hb_err_msg = pre_hb_err_msg
-            tracker.pre_launch_unmatched_uids = pre_uids
+            tracker.last_launch_hb_err_ts = pre_hb_err_ts
+            tracker.last_rejoin_error_code = rejoin_err_code
+            tracker.pre_launch_unmatched_ts = dict(pre_unmatched_ts)
+            tracker.halted_by_circuit_breaker = False
+            tracker.alive_since_mono = None
+            tracker.deferred_cooldown_set_wall_ts = None
+            tracker.deferred_cooldown_hb_ts = None
             if self.backend.can_read_proc:
                 tracker.ever_seen_running = True
             tracker.last_presence = None
@@ -3029,6 +3652,7 @@ class WatchdogEngine:
             tracker.last_meminfo_ts = None
             tracker.last_meminfo_pid = None
             tracker.last_pss_kb = None
+            tracker.consecutive_high_ram_samples = 0
             self._prev_screen_digest = None
             self._consecutive_screen_frozen = 0
 
@@ -3088,11 +3712,18 @@ class WatchdogEngine:
         snapshot_logcat: bool = True,
         already_recorded: bool = False,
     ) -> bool:
+        hb_err_key = (
+            event.details.pop("_hb_err_key", None)
+            if isinstance(event.details, dict)
+            else None
+        )
         with self._lock:
             acc = tracker.profile
             st = tracker.status
             if acc.id not in self._trackers or not acc.enabled:
                 return False
+            if isinstance(hb_err_key, tuple) and len(hb_err_key) == 3:
+                tracker.last_handled_hb_err_key = hb_err_key
 
         if not is_initial_launch:
             if not already_recorded:
@@ -3112,15 +3743,18 @@ class WatchdogEngine:
                 st.last_action = decision.action.value
                 st.next_allowed_rejoin_ts = None
                 st.updated_at = wall_now
+                tracker.halted_by_circuit_breaker = bool(decision.circuit_breaker_tripped)
                 tracker.pending_decision = None
                 tracker.pending_event = None
                 tracker.next_allowed_rejoin_ts = None
+                tracker.deferred_cooldown_set_wall_ts = None
+                tracker.deferred_cooldown_hb_ts = None
                 tracker.launch_error_backoff = False
                 tracker.pending_is_initial_launch = False
                 rj_hour = st.rejoins_last_hour
                 rj_tot = st.total_rejoins
             if decision.force_stop and self.backend.can_force_stop:
-                self.backend.force_stop(acc.package_name)
+                self._force_stop_with_warning(acc.package_name, context="halt")
             self.webhook_notifier.notify_incident(
                 acc,
                 event,
@@ -3133,6 +3767,7 @@ class WatchdogEngine:
         # Defer long-cooldown or repeated-failure rejoins without blocking other accounts
         with self._lock:
             consec_fail = st.consecutive_failures
+            eff_uid, eff_uname = self._effective_identity(tracker)
         needs_deferred_cooldown = (
             not is_initial_launch
             and decision.cooldown_sec > 0.0
@@ -3148,13 +3783,24 @@ class WatchdogEngine:
         )
         if needs_deferred_cooldown:
             if decision.force_stop and self.backend.can_force_stop:
-                self.backend.force_stop(acc.package_name)
+                self._force_stop_with_warning(acc.package_name, context="cooldown")
+            cur_hb = self.heartbeat_store.get_latest_heartbeat(
+                acc.id,
+                package_name=acc.package_name,
+                user_id=eff_uid,
+                username=eff_uname,
+            )
+            cur_hb_ts = _norm_ts(cur_hb.timestamp) if cur_hb is not None else None
             with self._lock:
                 tracker.pending_decision = decision
                 tracker.pending_event = event
                 tracker.next_allowed_rejoin_ts = mono_now + decision.cooldown_sec
+                tracker.deferred_cooldown_set_wall_ts = wall_now
+                tracker.deferred_cooldown_hb_ts = cur_hb_ts
                 tracker.launch_error_backoff = False
                 tracker.pending_is_initial_launch = False
+                if decision.force_stop and self.backend.can_force_stop:
+                    tracker.alive_since_mono = None
                 st.next_allowed_rejoin_ts = wall_now + decision.cooldown_sec
                 st.state = "cooldown"
                 st.last_action = decision.action.value
@@ -3179,6 +3825,215 @@ class WatchdogEngine:
             mono_now=mono_now,
             wall_now=wall_now,
             snapshot_logcat=snapshot_logcat,
+        )
+
+    def _maybe_trim_host_ram(
+        self,
+        enabled_trackers: Sequence[_AccountTracker],
+        process_samples: Mapping[
+            str, tuple[bool, Optional[int], Optional[bool], Optional[float], Optional[int]]
+        ],
+        *,
+        mono_now: float,
+        wall_now: float,
+    ) -> None:
+        """Run host-RAM-gated `am send-trim-memory` + `am kill-all` without crashing watchdog ticks."""
+        if not self.backend.can_force_stop:
+            return
+        with self._lock:
+            opt = self.config.optimizer
+            if not getattr(opt, "auto_ram_cleaner", False):
+                return
+            threshold_pct = float(getattr(opt, "ram_trim_threshold_percent", 82.0))
+            interval_sec = float(getattr(opt, "ram_trim_interval_sec", 900.0))
+            last_trim_ts = self._last_ram_trim_ts
+
+        if not (math.isfinite(threshold_pct) and math.isfinite(interval_sec)):
+            return
+        if last_trim_ts is not None and (mono_now - last_trim_ts) < interval_sec:
+            return
+
+        try:
+            host_ram_percent = self._get_cached_system_ram_percent(mono_now)
+            if (
+                isinstance(host_ram_percent, bool)
+                or not isinstance(host_ram_percent, (int, float))
+                or not math.isfinite(float(host_ram_percent))
+                or float(host_ram_percent) < threshold_pct
+            ):
+                return
+
+            ram_pct_val = float(host_ram_percent)
+            trim_pkgs: list[str] = []
+            seen_pkgs: set[str] = set()
+            with self._lock:
+                for tr in enabled_trackers:
+                    if not tr.profile.enabled or tr.profile.id not in self._trackers:
+                        continue
+                    sample_alive = bool(
+                        process_samples.get(tr.profile.id, (False, None, None, None, None))[0]
+                    )
+                    is_active = (
+                        sample_alive
+                        if self.backend.can_read_proc
+                        else (not tr.status.paused and not tr.status.halted)
+                    )
+                    pkg = tr.profile.package_name
+                    if is_active and pkg and pkg not in seen_pkgs:
+                        seen_pkgs.add(pkg)
+                        trim_pkgs.append(pkg)
+                self._last_ram_trim_ts = mono_now
+
+            trim_results = trim_running_packages_memory(
+                self.backend,
+                trim_pkgs,
+                level="RUNNING_CRITICAL",
+                kill_background=True,
+            )
+            with self._lock:
+                self._ram_trim_count += 1
+                trim_count = self._ram_trim_count
+
+            ok_steps = sum(1 for r in trim_results if r.ok)
+            total_steps = len(trim_results)
+            trim_msg = (
+                f"Host RAM {ram_pct_val:.1f}% >= {threshold_pct:.1f}%: "
+                f"trimmed {len(trim_pkgs)} package(s) ({ok_steps}/{total_steps} steps ok)"
+            )
+            LOGGER.info("Auto RAM cleaner: %s", trim_msg)
+            self._record_audit_event(
+                DetectionEvent(
+                    kind="ram_trim",
+                    message=trim_msg,
+                    source="ram_cleaner",
+                    timestamp=wall_now,
+                    details={
+                        "host_ram_percent": round(ram_pct_val, 2),
+                        "threshold_percent": round(threshold_pct, 2),
+                        "packages": trim_pkgs,
+                        "level": "RUNNING_CRITICAL",
+                        "kill_background": True,
+                        "ok_steps": ok_steps,
+                        "total_steps": total_steps,
+                        "trim_count": trim_count,
+                    },
+                )
+            )
+        except Exception as exc:
+            LOGGER.warning("Auto RAM cleaner trim failed: %s", exc)
+
+    def _maybe_recycle_leaking_account(
+        self,
+        process_samples: Mapping[
+            str, tuple[bool, Optional[int], Optional[bool], Optional[float], Optional[int]]
+        ],
+        *,
+        any_launched: bool,
+        mono_now: float,
+        wall_now: float,
+    ) -> bool:
+        """Recycle at most one high-PSS tab when all enabled tabs are steady and out of grace."""
+        if any_launched or not self.backend.can_force_stop or not self.backend.can_read_proc:
+            return False
+
+        ram_candidate: Optional[_AccountTracker] = None
+        ram_candidate_pss_kb = -1
+        with self._lock:
+            raw_max_ram = getattr(self.config.optimizer, "max_account_ram_mb", 0)
+            max_ram_mb = (
+                raw_max_ram
+                if isinstance(raw_max_ram, int)
+                and not isinstance(raw_max_ram, bool)
+                and raw_max_ram > 0
+                else 0
+            )
+            if max_ram_mb <= 0:
+                return False
+
+            current_enabled = [t for t in self._trackers.values() if t.profile.enabled]
+            for tr in current_enabled:
+                st_t = tr.status
+                if (
+                    st_t.state in ("launching", "rejoining", "cooldown")
+                    or tr.pending_rejoin_now
+                    or (
+                        tr.next_allowed_rejoin_ts is not None
+                        and not st_t.paused
+                        and not st_t.halted
+                    )
+                    or (
+                        not st_t.paused
+                        and not st_t.halted
+                        and self._is_in_startup_grace(tr, mono_now)
+                    )
+                ):
+                    return False
+
+            for tr in current_enabled:
+                st_t = tr.status
+                if st_t.paused or st_t.halted:
+                    continue
+                sample_alive = bool(
+                    process_samples.get(tr.profile.id, (False, None, None, None, None))[0]
+                )
+                if not sample_alive:
+                    continue
+                pss_val = tr.last_pss_kb
+                if (
+                    tr.consecutive_high_ram_samples >= 2
+                    and pss_val is not None
+                    and (pss_val / 1024.0) >= max_ram_mb
+                    and pss_val > ram_candidate_pss_kb
+                ):
+                    ram_candidate = tr
+                    ram_candidate_pss_kb = pss_val
+
+            if ram_candidate is None or ram_candidate_pss_kb < 0:
+                return False
+            cand_acc = ram_candidate.profile
+            consec_fail = ram_candidate.status.consecutive_failures
+            ram_samples = ram_candidate.consecutive_high_ram_samples
+            ram_candidate.consecutive_high_ram_samples = 0
+
+        pss_mb = ram_candidate_pss_kb / 1024.0
+        ram_msg = f"PSS RAM {pss_mb:.0f} MB >= {max_ram_mb} MB (single-tab leak recycle)"
+        ram_ev = DetectionEvent(
+            kind="ram_limit",
+            account_id=cand_acc.id,
+            package_name=cand_acc.package_name,
+            message=ram_msg,
+            source="ram_cleaner",
+            timestamp=wall_now,
+            details={
+                "pss_kb": ram_candidate_pss_kb,
+                "pss_mb": round(pss_mb, 1),
+                "max_account_ram_mb": max_ram_mb,
+                "consecutive_high_ram_samples": ram_samples,
+            },
+        )
+        ram_dec = evaluate_recovery(
+            event_kind="ram_limit",
+            message=ram_msg,
+            consecutive_failures=consec_fail,
+            account_id=cand_acc.id,
+            max_rejoins_per_hour=cand_acc.max_rejoins_per_hour,
+            circuit_breaker=self.circuit_breaker,
+            now=mono_now,
+        )
+        LOGGER.info(
+            "Auto RAM cleaner recycling %s (%s): %s",
+            cand_acc.id,
+            cand_acc.package_name,
+            ram_msg,
+        )
+        return self._phase4_handle_decision(
+            ram_candidate,
+            ram_ev,
+            ram_dec,
+            is_initial_launch=False,
+            mono_now=mono_now,
+            wall_now=wall_now,
+            snapshot_logcat=False,
         )
 
     def run_once(self) -> list[AccountRuntimeStatus]:
@@ -3221,6 +4076,36 @@ class WatchdogEngine:
         if use_presence:
             self._poll_presences(enabled_trackers, mono_now)
         with self._lock:
+            for t in enabled_trackers:
+                if not t.profile.enabled or t.status.paused:
+                    continue
+                if t.status.halted and not t.pending_rejoin_now and t.halted_by_circuit_breaker:
+                    rj_hr = self.circuit_breaker.count_in_window(t.profile.id, now=mono_now)
+                    t.status.rejoins_last_hour = rj_hr
+                    if t.profile.max_rejoins_per_hour > 0 and rj_hr < t.profile.max_rejoins_per_hour:
+                        LOGGER.info(
+                            "Hourly circuit breaker quota reopened for %s (%d/%d in last hour); auto-resuming.",
+                            t.profile.id,
+                            rj_hr,
+                            t.profile.max_rejoins_per_hour,
+                        )
+                        t.status.halted = False
+                        t.status.halt_reason = None
+                        t.status.consecutive_failures = 0
+                        t.status.next_allowed_rejoin_ts = None
+                        t.status.last_action = "circuit_breaker_resume"
+                        t.status.state = "monitoring"
+                        t.status.updated_at = wall_now
+                        t.halted_by_circuit_breaker = False
+                        t.pending_decision = None
+                        t.pending_event = None
+                        t.next_allowed_rejoin_ts = None
+                        t.deferred_cooldown_set_wall_ts = None
+                        t.deferred_cooldown_hb_ts = None
+                        t.launch_error_backoff = False
+                        t.pending_is_initial_launch = False
+                        t.last_handled_hb_err_key = None
+                        t.last_rejoin_error_code = None
             active_profiles = [
                 t.profile
                 for t in enabled_trackers
@@ -3279,6 +4164,15 @@ class WatchdogEngine:
         tick_screen_checked = False
         tick_screen_analysis: Optional[ScreenAnalysisResult] = None
         any_launched = False
+        launched_packages: set[str] = set()
+        if effective_screen_check and enabled_count > 1 and not check_foreground:
+            if not self._warned_screen_no_fg:
+                self._warned_screen_no_fg = True
+                LOGGER.warning(
+                    "Multi-tab screen check (%d accounts) skipped while check_foreground=False "
+                    "to avoid misattributing a single screencap across clones; enable check_foreground=True.",
+                    enabled_count,
+                )
         for tracker in all_trackers:
             with self._lock:
                 if tracker.profile.id not in self._trackers:
@@ -3346,9 +4240,16 @@ class WatchdogEngine:
                 st.in_foreground = in_fg
                 st.cpu_percent = round(cpu_pct, 2) if cpu_pct is not None else None
                 st.memory_pss_kb = pss_kb
+                if self.backend.can_read_proc:
+                    if alive:
+                        if tracker.alive_since_mono is None:
+                            tracker.alive_since_mono = mono_now
+                    else:
+                        tracker.alive_since_mono = None
                 if hb_eval.payload is not None and hb_post_launch:
-                    if hb_eval.payload.timestamp > 0.0:
-                        st.last_heartbeat_ts = hb_eval.payload.timestamp
+                    hb_ts_clean = _norm_ts(hb_eval.payload.timestamp)
+                    if hb_ts_clean is not None and hb_ts_clean > 0.0:
+                        st.last_heartbeat_ts = hb_ts_clean
                     st.heartbeat_age_sec = (
                         round(hb_eval.age_sec, 2) if hb_eval.age_sec is not None else None
                     )
@@ -3362,16 +4263,44 @@ class WatchdogEngine:
                 next_rejoin_ts = tracker.next_allowed_rejoin_ts
                 pending_now = tracker.pending_rejoin_now
                 in_error_backoff = tracker.launch_error_backoff
+                cd_set_wall = tracker.deferred_cooldown_set_wall_ts
+                cd_hb_ts = tracker.deferred_cooldown_hb_ts
 
             # Process pending deferred cooldown if active and no new manual/halt event overrides it
             if next_rejoin_ts is not None and not pending_now:
-                if in_error_backoff and (hb_confirmed_alive or presence_confirmed_alive):
+                recovered_in_error_backoff = in_error_backoff and (
+                    hb_confirmed_alive or presence_confirmed_alive
+                )
+                recovered_in_normal_cooldown = False
+                if (
+                    not in_error_backoff
+                    and hb_confirmed_alive
+                    and hb_eval.payload is not None
+                    and (alive or not self.backend.can_read_proc)
+                ):
+                    cur_hb_ts = _norm_ts(hb_eval.payload.timestamp)
+                    if (
+                        cur_hb_ts is not None
+                        and math.isfinite(cur_hb_ts)
+                        and cur_hb_ts > 0.0
+                        and cd_set_wall is not None
+                        and cur_hb_ts >= math.floor(cd_set_wall)
+                        and (cur_hb_ts == math.floor(cur_hb_ts) or cur_hb_ts >= cd_set_wall)
+                        and (cd_hb_ts is None or cur_hb_ts > cd_hb_ts)
+                    ):
+                        recovered_in_normal_cooldown = True
+
+                if recovered_in_error_backoff or recovered_in_normal_cooldown:
                     with self._lock:
                         tracker.next_allowed_rejoin_ts = None
+                        tracker.deferred_cooldown_set_wall_ts = None
+                        tracker.deferred_cooldown_hb_ts = None
                         tracker.pending_decision = None
                         tracker.pending_event = None
                         tracker.launch_error_backoff = False
                         tracker.pending_is_initial_launch = False
+                        tracker.last_handled_hb_err_key = None
+                        tracker.last_rejoin_error_code = None
                         tracker.ever_seen_running = True
                         st.next_allowed_rejoin_ts = None
                         st.consecutive_failures = 0
@@ -3380,7 +4309,12 @@ class WatchdogEngine:
                         st.updated_at = wall_now
                     continue
 
-                if use_heartbeat and lua_events:
+                filtered_cd_lua = (
+                    self._filter_post_launch_lua_events(tracker, lua_events, mono_now=mono_now)
+                    if (use_heartbeat and lua_events)
+                    else []
+                )
+                if use_heartbeat and filtered_cd_lua:
                     # Only escalate fatal/halting Lua errors (e.g. 280/524) out of active cooldown;
                     # secondary non-fatal events (e.g. CoreGui.ErrorPrompt after ErrorMessageChanged)
                     # must NOT prematurely clear a cooldown window.
@@ -3390,7 +4324,7 @@ class WatchdogEngine:
                         in_foreground=in_fg,
                         cpu_percent=cpu_pct,
                         hb_eval=hb_eval,
-                        lua_events=lua_events,
+                        lua_events=filtered_cd_lua,
                         log_events=pkg_log_events,
                         enabled_count=enabled_count,
                         mono_now=mono_now,
@@ -3413,6 +4347,7 @@ class WatchdogEngine:
                             already_recorded=any(event is le for le in lua_events),
                         ):
                             any_launched = True
+                            launched_packages.add(acc.package_name)
                         continue
 
                 if mono_now < next_rejoin_ts:
@@ -3459,6 +4394,7 @@ class WatchdogEngine:
                         snapshot_logcat=False,
                     ):
                         any_launched = True
+                        launched_packages.add(acc.package_name)
                     continue
 
                 with self._lock:
@@ -3488,6 +4424,7 @@ class WatchdogEngine:
                     snapshot_logcat=False,
                 ):
                     any_launched = True
+                    launched_packages.add(acc.package_name)
                 continue
 
             event, decision, is_init = self._classify_account_incident(
@@ -3503,6 +4440,26 @@ class WatchdogEngine:
                 wall_now=wall_now,
                 check_method=check_method,
             )
+
+            # C1: Launch-and-bind 1 unbound shared-workspace clone at a time so anonymous
+            # per-UserId heartbeats bind 1-to-1 unambiguously instead of deadlocking forever.
+            if (
+                event is not None
+                and decision is not None
+                and is_init
+                and use_heartbeat
+                and self._should_defer_unbound_shared_launch(tracker, all_trackers, mono_now)
+            ):
+                with self._lock:
+                    if (
+                        tracker.profile.id in self._trackers
+                        and tracker.profile.enabled
+                        and not st.paused
+                        and not st.halted
+                    ):
+                        st.state = "starting"
+                        st.updated_at = wall_now
+                continue
 
             screen_tap_sent = False
             screen_eligible = (in_fg is True) or (enabled_count == 1 and in_fg is not False)
@@ -3539,6 +4496,7 @@ class WatchdogEngine:
                     already_recorded=any(event is le for le in lua_events),
                 ):
                     any_launched = True
+                    launched_packages.add(acc.package_name)
             elif not screen_tap_sent:
                 with self._lock:
                     if (
@@ -3551,6 +4509,8 @@ class WatchdogEngine:
                     if hb_confirmed_alive:
                         st.consecutive_failures = 0
                         st.last_error_code = None
+                        tracker.last_handled_hb_err_key = None
+                        tracker.last_rejoin_error_code = None
                         tracker.ever_seen_running = True
                         st.state = "running"
                     elif not self.backend.can_read_proc:
@@ -3571,12 +4531,22 @@ class WatchdogEngine:
                     elif alive:
                         in_grace = self._is_in_startup_grace(tracker, mono_now)
                         if not in_grace:
-                            if presence_confirmed_alive or (
-                                check_method == CheckMethod.SCREEN_PROCESS
-                                and screen_eligible
-                                and tick_screen_analysis is not None
-                                and not tick_screen_analysis.modal_detected
-                                and not tick_screen_analysis.frozen_frame
+                            sustained_uptime_sec = max(float(self.config.startup_grace_sec), 60.0)
+                            sustained_healthy_alive = (
+                                tracker.consecutive_frozen == 0
+                                and tracker.alive_since_mono is not None
+                                and (mono_now - tracker.alive_since_mono) >= sustained_uptime_sec
+                            )
+                            if (
+                                presence_confirmed_alive
+                                or sustained_healthy_alive
+                                or (
+                                    check_method == CheckMethod.SCREEN_PROCESS
+                                    and screen_eligible
+                                    and tick_screen_analysis is not None
+                                    and not tick_screen_analysis.modal_detected
+                                    and not tick_screen_analysis.frozen_frame
+                                )
                             ):
                                 st.consecutive_failures = 0
                             st.last_error_code = None
@@ -3589,8 +4559,47 @@ class WatchdogEngine:
                         st.state = "monitoring"
                     st.updated_at = wall_now
 
+        self._maybe_trim_host_ram(
+            enabled_trackers,
+            process_samples,
+            mono_now=mono_now,
+            wall_now=wall_now,
+        )
+        if self._maybe_recycle_leaking_account(
+            process_samples,
+            any_launched=any_launched,
+            mono_now=mono_now,
+            wall_now=wall_now,
+        ):
+            any_launched = True
+            with self._lock:
+                for t in enabled_trackers:
+                    if t.last_launch_ts is not None and t.last_launch_ts >= mono_now:
+                        launched_packages.add(t.profile.package_name)
+
         if any_launched:
-            self._snapshot_logcat_cursor()
+            with self._lock:
+                sibling_packages = {
+                    t.profile.package_name
+                    for t in enabled_trackers
+                    if t.profile.enabled
+                    and not t.status.paused
+                    and not t.status.halted
+                    and t.profile.package_name not in launched_packages
+                    and (
+                        process_samples.get(t.profile.id, (False, None, None, None, None))[0]
+                        or t.last_launch_ts is not None
+                    )
+                }
+                for t in enabled_trackers:
+                    if t.profile.package_name in sibling_packages and t.status.pid:
+                        bucket_pkgs = pid_to_packages.setdefault(int(t.status.pid), [])
+                        if t.profile.package_name not in bucket_pkgs:
+                            bucket_pkgs.append(t.profile.package_name)
+            self._snapshot_logcat_cursor(
+                sibling_packages=sibling_packages or None,
+                pid_to_packages=pid_to_packages,
+            )
 
         # Phase 5: Update thread-safe dashboard snapshot
         with self._lock:
@@ -3659,6 +4668,12 @@ class WatchdogEngine:
                 self._optimizer_applied = True
             except Exception as exc:
                 LOGGER.warning("Failed applying startup optimizer settings: %s", exc)
+        elif opt_cfg.wake_lock:
+            self._wake_lock_attempted = True
+            try:
+                acquire_wake_lock(self.backend)
+            except Exception as exc:
+                LOGGER.debug("Best-effort acquire_wake_lock failed: %s", exc)
 
         if self.dashboard_server is not None:
             self.dashboard_server.start(background=True)

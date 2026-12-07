@@ -16,7 +16,13 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from .models import AccountProfile, DetectionEvent, HeartbeatPayload
+from .models import (
+    AccountProfile,
+    DetectionEvent,
+    HeartbeatPayload,
+    _coerce_optional_int,
+    _normalize_epoch_seconds,
+)
 
 DEFAULT_HEARTBEAT_FILENAME = "potato_heartbeat.json"
 
@@ -27,6 +33,32 @@ _LOCAL_HB_CACHE: dict[str, tuple[int, int, int, int, float, HeartbeatPayload]] =
 
 def _reject_non_finite_json(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant in heartbeat: {token!r}")
+
+
+def _coerce_event_user_id(details: Mapping[str, Any]) -> Optional[int]:
+    """Extract a positive integer Roblox userId from event details (handles float/str, rejects bool/non-finite)."""
+    raw_uid = details.get("user_id")
+    if raw_uid is None:
+        raw_uid = details.get("userId")
+    if raw_uid is None or isinstance(raw_uid, bool):
+        return None
+    try:
+        if isinstance(raw_uid, str):
+            stripped = raw_uid.strip()
+            if not stripped:
+                return None
+            if "." in stripped:
+                fval = float(stripped)
+                parsed = int(fval) if math.isfinite(fval) and fval.is_integer() else None
+            else:
+                parsed = _coerce_optional_int(stripped)
+        elif isinstance(raw_uid, float):
+            parsed = _coerce_optional_int(raw_uid) if math.isfinite(raw_uid) and raw_uid.is_integer() else None
+        else:
+            parsed = _coerce_optional_int(raw_uid)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if (parsed is not None and parsed > 0) else None
 
 
 def _is_scoped_workspace_path(workspace: str, package_name: str) -> bool:
@@ -481,6 +513,7 @@ def check_heartbeat_freshness(
     ts = float(payload.timestamp)
     if not math.isfinite(current) or not math.isfinite(ts) or ts <= 0.0:
         return False, None
+    ts = float(_normalize_epoch_seconds(ts) or 0.0)
 
     raw_age = current - ts
     age_sec = max(0.0, raw_age)
@@ -732,6 +765,69 @@ class HeartbeatStore:
             items.sort(key=lambda pair: _heartbeat_sort_key(pair[1]), reverse=True)
             return items
 
+    def get_unmatched_error_events(self) -> list[dict[str, Any]]:
+        """Summarize disconnect/error events or error heartbeats sitting in unregistered buckets."""
+        with self._lock:
+            summaries: list[dict[str, Any]] = []
+            for key, bucket in self._buckets.items():
+                if key in self._registered_accounts:
+                    continue
+                pending_errs = [
+                    ev
+                    for ev in bucket.pending_events
+                    if ev.error_code is not None or (ev.message and ev.message.strip())
+                ]
+                latest_hb = bucket.latest()
+                if pending_errs:
+                    latest_ev = max(
+                        pending_errs,
+                        key=lambda e: float(e.timestamp) if math.isfinite(float(e.timestamp)) else 0.0,
+                    )
+                    details = latest_ev.details if isinstance(latest_ev.details, Mapping) else {}
+                    uid_val = _coerce_event_user_id(details)
+                    if uid_val is None and latest_hb is not None and latest_hb.user_id:
+                        uid_val = int(latest_hb.user_id)
+                    uname_val = details.get("username")
+                    if not (isinstance(uname_val, str) and uname_val.strip()) and latest_hb is not None:
+                        uname_val = latest_hb.username
+                    summaries.append(
+                        {
+                            "key": key,
+                            "user_id": uid_val,
+                            "username": str(uname_val).strip()
+                            if isinstance(uname_val, str) and uname_val.strip()
+                            else None,
+                            "error_code": latest_ev.error_code,
+                            "message": latest_ev.message,
+                            "kind": latest_ev.kind,
+                            "source": latest_ev.source,
+                            "timestamp": float(latest_ev.timestamp),
+                            "count": len(pending_errs),
+                        }
+                    )
+                elif latest_hb is not None and (
+                    latest_hb.error_code is not None
+                    or (latest_hb.error_message and latest_hb.error_message.strip())
+                ):
+                    summaries.append(
+                        {
+                            "key": key,
+                            "user_id": latest_hb.user_id,
+                            "username": latest_hb.username,
+                            "error_code": latest_hb.error_code,
+                            "message": latest_hb.error_message or "",
+                            "kind": "heartbeat_error",
+                            "source": latest_hb.source,
+                            "timestamp": float(latest_hb.timestamp),
+                            "count": 1,
+                        }
+                    )
+            summaries.sort(
+                key=lambda item: float(item.get("timestamp") or 0.0),
+                reverse=True,
+            )
+            return summaries
+
     def _resolve_key(
         self,
         *,
@@ -790,6 +886,14 @@ class HeartbeatStore:
         """Store a heartbeat payload (HTTP or workspace file) under its resolved account key."""
         with self._lock:
             now = time.time()
+            if math.isfinite(float(payload.timestamp)) and float(payload.timestamp) > 1e11:
+                payload.timestamp = float(_normalize_epoch_seconds(float(payload.timestamp)) or 0.0)
+            if (
+                payload.error_timestamp is not None
+                and math.isfinite(float(payload.error_timestamp))
+                and float(payload.error_timestamp) > 1e11
+            ):
+                payload.error_timestamp = _normalize_epoch_seconds(float(payload.error_timestamp))
             if payload.received_at is None:
                 payload.received_at = now
             key = self._resolve_key(
@@ -819,10 +923,11 @@ class HeartbeatStore:
         with self._lock:
             if event.timestamp <= 0.0:
                 event.timestamp = time.time()
+            elif math.isfinite(float(event.timestamp)) and float(event.timestamp) > 1e11:
+                event.timestamp = float(_normalize_epoch_seconds(float(event.timestamp)) or time.time())
             details = event.details if isinstance(event.details, Mapping) else {}
-            user_id = details.get("user_id") or details.get("userId")
             username = details.get("username")
-            uid_int = int(user_id) if isinstance(user_id, int) and not isinstance(user_id, bool) else None
+            uid_int = _coerce_event_user_id(details)
             uname_str = str(username) if isinstance(username, str) else None
 
             key = self._resolve_key(

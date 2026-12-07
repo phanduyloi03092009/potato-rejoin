@@ -1044,12 +1044,12 @@ class ShareLinkResolver(_BaseRobloxClient):
         if universe_id is None:
             universe_id = _parse_optional_int(payload.get("universeId"))
         access_code = _parse_optional_str(
-            invite_data.get("privateServerAccessCode")
+            invite_data.get("linkCode")
+            or payload.get("linkCode")
+            or invite_data.get("privateServerAccessCode")
             or invite_data.get("accessCode")
-            or invite_data.get("linkCode")
             or payload.get("privateServerAccessCode")
             or payload.get("accessCode")
-            or payload.get("linkCode")
         )
         instance_id = _parse_optional_str(
             invite_data.get("gameInstanceId")

@@ -267,6 +267,81 @@ def _parse_system_ram_percent(snapshot: Mapping[str, Any]) -> Optional[float]:
     return val
 
 
+def _format_unmatched_error_warning(raw: Any) -> Optional[str]:
+    """Summarize ``snapshot['unmatched_error_events']`` as a single-line warning text."""
+    if not raw or isinstance(raw, bool):
+        return None
+    codes: list[str] = []
+
+    def _add_code(val: Any) -> None:
+        if val is None or isinstance(val, bool):
+            return
+        if isinstance(val, (int, float)):
+            fval = float(val)
+            if fval != fval or fval == float("inf") or fval == float("-inf"):
+                return
+            tag = f"E{int(fval)}"
+        else:
+            cleaned = " ".join(str(val).split())
+            if not cleaned:
+                return
+            tag = cleaned if cleaned.startswith("E") else f"E{cleaned}"
+        if tag not in codes and len(codes) < 3:
+            codes.append(tag)
+
+    total = 0
+    if isinstance(raw, int):
+        total = raw
+    elif isinstance(raw, Mapping):
+        raw_cnt = raw.get("count")
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool):
+            total = raw_cnt
+        else:
+            int_sum = sum(
+                v for v in raw.values() if isinstance(v, int) and not isinstance(v, bool) and v > 0
+            )
+            total = int_sum if int_sum > 0 else len(raw)
+        for c_key in ("error_code", "errorCode"):
+            _add_code(raw.get(c_key))
+        raw_codes = raw.get("codes") or raw.get("error_codes")
+        if isinstance(raw_codes, (list, tuple, set)):
+            for c_val in raw_codes:
+                _add_code(c_val)
+        raw_items = raw.get("events") or raw.get("buckets") or raw.get("items")
+        if isinstance(raw_items, (list, tuple)):
+            for item in raw_items:
+                if isinstance(item, Mapping):
+                    c_val = item.get("error_code")
+                    if c_val is None:
+                        c_val = item.get("errorCode")
+                    _add_code(c_val)
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, Mapping):
+                cnt = item.get("count")
+                total += cnt if (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0) else 1
+                c_val = item.get("error_code")
+                if c_val is None:
+                    c_val = item.get("errorCode")
+                _add_code(c_val)
+                item_codes = item.get("error_codes") or item.get("codes")
+                if isinstance(item_codes, (list, tuple, set)):
+                    for ic in item_codes:
+                        _add_code(ic)
+            else:
+                total += 1
+    else:
+        one_line = " ".join(str(raw).split())
+        if not one_line:
+            return None
+        return f"Unbound error: {one_line}"
+
+    if total <= 0:
+        return None
+    code_part = f" ({','.join(codes)})" if codes else ""
+    return f"{total} unbound error(s){code_part}: bind user_id/cookie"
+
+
 def _render_compact_shouko_tui(
     snapshot: Mapping[str, Any],
     *,
@@ -279,6 +354,7 @@ def _render_compact_shouko_tui(
     reset = "\x1b[0m"
     bold = "\x1b[1m"
     cyan = "\x1b[36m"
+    yellow = "\x1b[33m"
     dim = "\x1b[2m"
 
     tool_name = str(snapshot.get("tool_name") or "Potato Rejoin")
@@ -288,6 +364,7 @@ def _render_compact_shouko_tui(
     accounts = snapshot.get("accounts") or []
     events = snapshot.get("events") or []
     unmatched = snapshot.get("unmatched_heartbeats") or []
+    unmatched_err_msg = _format_unmatched_error_warning(snapshot.get("unmatched_error_events"))
 
     box_width = max(24, min(cols, 118))
 
@@ -354,6 +431,10 @@ def _render_compact_shouko_tui(
         )
         out.append(f"{dim}{ub_plain}{reset}")
 
+    if unmatched_err_msg:
+        ue_plain = _truncate_cell(f"| ! {unmatched_err_msg}", box_width)
+        out.append(f"{dim}{yellow}{ue_plain}{reset}")
+
     if events:
         for ev in events[:2]:
             who = ev.get("account_id") or ev.get("package_name") or "-"
@@ -382,6 +463,7 @@ def render_tui_snapshot(
     accounts = snapshot.get("accounts") or []
     events = snapshot.get("events") or []
     unmatched = snapshot.get("unmatched_heartbeats") or []
+    unmatched_err_msg = _format_unmatched_error_warning(snapshot.get("unmatched_error_events"))
     ram_pct = _parse_system_ram_percent(snapshot)
 
     now_str = datetime.now().strftime("%H:%M:%S")
@@ -411,6 +493,8 @@ def render_tui_snapshot(
                 f"cpu={cpu} ram={pss} fps={fps} hb_age={age} "
                 f"rejoins={acc.get('rejoins_last_hour', 0)}/h({acc.get('total_rejoins', 0)}){err}"
             )
+        if unmatched_err_msg:
+            lines.append(f"  [WARN] {unmatched_err_msg}")
         return "\n".join(lines)
 
     cols = _get_tui_columns()
@@ -426,6 +510,7 @@ def render_tui_snapshot(
     reset = "\x1b[0m"
     bold = "\x1b[1m"
     cyan = "\x1b[36m"
+    yellow = "\x1b[33m"
     dim = "\x1b[2m"
 
     detail_width = max(15, min(40, cols - 104))
@@ -507,6 +592,13 @@ def render_tui_snapshot(
                 f"Note: {len(unmatched)} unmatched workspace heartbeat(s) — set user_id/username or sync cookies.",
                 cols,
             )
+            + f"{reset}"
+        )
+
+    if unmatched_err_msg:
+        out.append(
+            f"{dim}{yellow}"
+            + _truncate_cell(f"WARN: {unmatched_err_msg}", cols)
             + f"{reset}"
         )
 
@@ -728,7 +820,7 @@ def _resolve_test_rejoin_uri(acc: AccountProfile, *, dry_run: bool) -> str:
                             "launch_data": resolved.launch_data or acc.launch_data,
                         }
                     )
-            except RobloxApiError as exc:
+            except (RobloxApiError, ValueError) as exc:
                 LOGGER.warning("ShareLinkResolver fallback during test-rejoin: %s", exc)
     return build_roblox_uri(acc)
 
@@ -1775,11 +1867,28 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
         return 1
 
     target_dirs = explicit_targets
+    discovered: list[Mapping[str, Any]] = []
     if not target_dirs:
-        discovered = discover_executor_paths(backend=backend)
-        target_dirs = [str(d["autoexec"]) for d in discovered if d.get("autoexec")]
+        cfg_packages = (
+            list(dict.fromkeys(a.package_name for a in cfg.accounts if a.package_name))
+            if cfg is not None
+            else []
+        )
+        if cfg_packages:
+            discovered = list(discover_executor_paths(backend=backend, packages=cfg_packages))
+        else:
+            discovered = list(discover_executor_paths(backend=backend))
+        target_dirs = list(dict.fromkeys(str(d["autoexec"]) for d in discovered if d.get("autoexec")))
 
+    raw_fps_cap = getattr(args, "fps_cap", 0)
+    fps_cap = 0 if raw_fps_cap is None else raw_fps_cap
     black_screen = bool(getattr(args, "black_screen", False))
+    both_ext = bool(getattr(args, "both_ext", True))
+    raw_low_gfx = getattr(args, "low_gfx", None)
+    if raw_low_gfx is None:
+        low_gfx = bool(getattr(cfg.optimizer, "lua_low_gfx", False)) if cfg is not None else False
+    else:
+        low_gfx = bool(raw_low_gfx)
     script_url = str(getattr(args, "script_url", "") or "").strip()
 
     if not target_dirs:
@@ -1789,8 +1898,9 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
                     template_arg,
                     http_endpoint=endpoint,
                     auth_token=auth_token,
-                    fps_cap=args.fps_cap,
+                    fps_cap=fps_cap,
                     black_screen=black_screen,
+                    low_gfx=low_gfx,
                     custom_script_url=script_url,
                 )
             except (OSError, ValueError) as exc:
@@ -1799,10 +1909,11 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
             print("Dry-run: no Autoexecute directories detected on target.")
             print(f"  Source Template : {source_label}")
             print(f"  HTTP Endpoint   : {endpoint}")
-            print(f"  FPS Cap         : {args.fps_cap}")
+            print(f"  FPS Cap         : {fps_cap}")
             print(f"  Black Screen    : {black_screen}")
+            print(f"  Low-GFX Cleaner : {low_gfx}")
             print(f"  Custom Script   : {script_url or '-'}")
-            print(f"  Both Extensions : {bool(args.both_ext)}")
+            print(f"  Both Extensions : {both_ext}")
             print(f"  Rendered Bytes  : {len(rendered.encode('utf-8'))}")
             print("  Preset Candidate Autoexecute Folders:")
             for exec_name, meta in EXECUTOR_PRESETS.items():
@@ -1815,19 +1926,55 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
         )
         return 1
 
+    scoped_by_dir: dict[str, tuple[str, str]] = {}
+    if not explicit_targets and cfg is not None and discovered:
+        acc_by_pkg: dict[str, AccountProfile] = {}
+        for acc in cfg.accounts:
+            pkg_key = (acc.package_name or "").strip()
+            if not pkg_key:
+                continue
+            if pkg_key not in acc_by_pkg or acc.enabled:
+                acc_by_pkg[pkg_key] = acc
+        for entry in discovered:
+            raw_ae = entry.get("autoexec")
+            if raw_ae and entry.get("scoped_storage") and entry.get("package_name"):
+                ae_dir = str(raw_ae).strip()
+                pkg_name = str(entry["package_name"]).strip()
+                matched_acc = acc_by_pkg.get(pkg_name)
+                if ae_dir and matched_acc is not None:
+                    scoped_by_dir[ae_dir] = (matched_acc.id, pkg_name)
+
+    common_deploy_opts: dict[str, Any] = {
+        "backend": backend,
+        "also_write_lua_ext": both_ext,
+        "dry_run": bool(args.dry_run),
+        "http_endpoint": endpoint,
+        "auth_token": auth_token,
+        "fps_cap": fps_cap,
+        "black_screen": black_screen,
+        "low_gfx": low_gfx,
+        "custom_script_url": script_url,
+    }
     try:
-        results = deploy_lua_bridge(
-            template_arg,
-            target_dirs,
-            backend=backend,
-            also_write_lua_ext=bool(args.both_ext),
-            dry_run=bool(args.dry_run),
-            http_endpoint=endpoint,
-            auth_token=auth_token,
-            fps_cap=args.fps_cap,
-            black_screen=black_screen,
-            custom_script_url=script_url,
-        )
+        if scoped_by_dir:
+            shared_dirs = [d for d in target_dirs if d not in scoped_by_dir]
+            results: list[dict[str, Any]] = []
+            if shared_dirs:
+                results.extend(deploy_lua_bridge(template_arg, shared_dirs, **common_deploy_opts))
+            for ae_dir in target_dirs:
+                if ae_dir in scoped_by_dir:
+                    acc_id, pkg_name = scoped_by_dir[ae_dir]
+                    results.extend(
+                        deploy_lua_bridge(
+                            template_arg,
+                            [ae_dir],
+                            account_id=acc_id,
+                            package_hint=pkg_name,
+                            **common_deploy_opts,
+                        )
+                    )
+        else:
+            results = deploy_lua_bridge(template_arg, target_dirs, **common_deploy_opts)
     except (OSError, ValueError) as exc:
         print(f"Bridge deployment failed: {exc}", file=sys.stderr)
         return 1
@@ -1835,8 +1982,8 @@ def _cmd_deploy_bridge(args: argparse.Namespace) -> int:
     mode_label = backend.name if backend is not None else "local"
     prefix = "Dry-run bridge deployment" if args.dry_run else "Deployed Luau bridge"
     print(
-        f"{prefix} (mode={mode_label}, endpoint={endpoint}, fps_cap={args.fps_cap}, "
-        f"black_screen={black_screen}, script_url={script_url or '-'}):"
+        f"{prefix} (mode={mode_label}, endpoint={endpoint}, fps_cap={fps_cap}, "
+        f"black_screen={black_screen}, low_gfx={low_gfx}, script_url={script_url or '-'}):"
     )
     for row in results:
         mark = "OK" if row.get("ok") else "FAIL"
@@ -3627,14 +3774,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set CONFIG.BLACK_SCREEN = true to disable 3D rendering and cut GPU/heat",
     )
     p_dep.add_argument(
+        "--low-gfx",
+        action="store_true",
+        default=None,
+        help="Set CONFIG.LOW_GFX_CLEANER = true (keeps FPS_CAP unchanged; inherits config optimizer.lua_low_gfx when omitted)",
+    )
+    p_dep.add_argument(
         "--script-url",
         default="",
         help="Optional HTTPS loadstring URL written into CONFIG.CUSTOM_SCRIPT_URL",
     )
     p_dep.add_argument(
         "--both-ext",
-        action="store_true",
-        help="Write both potato_bridge.luau and potato_bridge.lua",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write both potato_bridge.luau and potato_bridge.lua (default: enabled; --no-both-ext for .luau only)",
     )
     p_dep.add_argument(
         "--dry-run",

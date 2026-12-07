@@ -39,7 +39,12 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _get_field(data: Mapping[str, Any], key: str) -> Any:
@@ -227,6 +232,24 @@ def _parse_optimizer(raw: Any) -> OptimizerConfig:
             f"optimizer.fflags_allowlist_safe: expected object, got {type(raw_fflags).__name__}"
         )
 
+    raw_ram_threshold = coalesce_unset(_get_field(raw, "ram_trim_threshold_percent"), 82.0)
+    if not _is_finite_number(raw_ram_threshold):
+        raise ValueError(
+            f"optimizer.ram_trim_threshold_percent: expected finite number, got {raw_ram_threshold!r}"
+        )
+
+    raw_ram_interval = coalesce_unset(_get_field(raw, "ram_trim_interval_sec"), 900.0)
+    if not _is_finite_number(raw_ram_interval):
+        raise ValueError(
+            f"optimizer.ram_trim_interval_sec: expected finite number, got {raw_ram_interval!r}"
+        )
+
+    raw_max_ram_mb = coalesce_unset(_get_field(raw, "max_account_ram_mb"), 0)
+    if not _is_strict_int(raw_max_ram_mb):
+        raise ValueError(
+            f"optimizer.max_account_ram_mb: expected integer, got {type(raw_max_ram_mb).__name__}"
+        )
+
     return OptimizerConfig(
         apply_on_start=_bool("apply_on_start", False),
         wm_size=raw_wm_size,
@@ -235,6 +258,11 @@ def _parse_optimizer(raw: Any) -> OptimizerConfig:
         trim_caches=_bool("trim_caches", False),
         wake_lock=_bool("wake_lock", False),
         fflags_allowlist_safe=dict(raw_fflags),
+        auto_ram_cleaner=_bool("auto_ram_cleaner", False),
+        ram_trim_threshold_percent=float(raw_ram_threshold),
+        ram_trim_interval_sec=float(raw_ram_interval),
+        max_account_ram_mb=raw_max_ram_mb,
+        lua_low_gfx=_bool("lua_low_gfx", False),
     )
 
 
@@ -628,6 +656,36 @@ def validate_config(cfg: PotatoConfig) -> None:
                     errors.append(
                         f"optimizer.fflags_allowlist_safe[{k!r}]: float value must be finite (got {v!r})"
                     )
+        if not isinstance(opt.auto_ram_cleaner, bool):
+            errors.append(
+                f"optimizer.auto_ram_cleaner: must be bool (got {opt.auto_ram_cleaner!r})"
+            )
+        if (
+            not _is_finite_number(opt.ram_trim_threshold_percent)
+            or float(opt.ram_trim_threshold_percent) < 50.0
+            or float(opt.ram_trim_threshold_percent) > 99.0
+        ):
+            errors.append(
+                f"optimizer.ram_trim_threshold_percent: must be a finite number in [50.0, 99.0] (got {opt.ram_trim_threshold_percent!r})"
+            )
+        if (
+            not _is_finite_number(opt.ram_trim_interval_sec)
+            or float(opt.ram_trim_interval_sec) < 60.0
+            or float(opt.ram_trim_interval_sec) > 86400.0
+        ):
+            errors.append(
+                f"optimizer.ram_trim_interval_sec: must be a finite number in [60.0, 86400.0] (got {opt.ram_trim_interval_sec!r})"
+            )
+        if not _is_strict_int(opt.max_account_ram_mb) or (
+            opt.max_account_ram_mb != 0 and not (256 <= opt.max_account_ram_mb <= 16384)
+        ):
+            errors.append(
+                f"optimizer.max_account_ram_mb: must be 0 or an integer in [256, 16384] (got {opt.max_account_ram_mb!r})"
+            )
+        if not isinstance(opt.lua_low_gfx, bool):
+            errors.append(
+                f"optimizer.lua_low_gfx: must be bool (got {opt.lua_low_gfx!r})"
+            )
 
     # Validate ServerConfig
     srv = cfg.server
@@ -971,6 +1029,11 @@ def default_example_config() -> PotatoConfig:
                 "FFlagDebugSkyGray": True,
                 "FFlagDebugGraphicsPreferOpenGL": True,
             },
+            auto_ram_cleaner=False,
+            ram_trim_threshold_percent=82.0,
+            ram_trim_interval_sec=900.0,
+            max_account_ram_mb=0,
+            lua_low_gfx=False,
         ),
         server=ServerConfig(
             host="127.0.0.1",

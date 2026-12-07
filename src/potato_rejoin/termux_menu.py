@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import importlib
+import inspect
 import json
 import math
 import os
@@ -72,6 +73,7 @@ from .optimizer import (
     get_android_id,
     set_android_id,
     set_freeform_multi_window,
+    trim_running_packages_memory,
     validate_wm_density,
     validate_wm_size,
 )
@@ -1936,6 +1938,13 @@ def _handle_deploy_bridge(
     except ValueError as exc:
         print(f"Invalid Lua Bridge input: {exc}", file=sys.stderr)
         return
+    low_gfx = False
+    if cfg_in and Path(cfg_in).is_file():
+        try:
+            loaded_bridge_cfg = load_config(cfg_in)
+            low_gfx = bool(getattr(loaded_bridge_cfg.optimizer, "lua_low_gfx", False))
+        except (OSError, ValueError):
+            low_gfx = False
     cli._cmd_deploy_bridge(
         argparse.Namespace(
             config=cfg_in or None,
@@ -1943,6 +1952,7 @@ def _handle_deploy_bridge(
             endpoint=None,
             fps_cap=fps_cap,
             black_screen=black_screen,
+            low_gfx=low_gfx,
             script_url=script_url,
             both_ext=True,
             dry_run=dry_ans,
@@ -2367,7 +2377,7 @@ def menu_display_optimizer(
     *,
     cli_mod: Any = None,
 ) -> None:
-    """Option 6: Farm Optimization, FFlags & Screen-Check submenu (`1..4, 0`)."""
+    """Option 6: Farm Optimization, FFlags, RAM Cleaner & Screen-Check submenu (`1..6, 0`)."""
     cli = _resolve_cli(cli_mod)
     _print_menu_block(
         cli,
@@ -2377,6 +2387,8 @@ def menu_display_optimizer(
             ("  2", "Khôi phục hiển thị & wake lock / Restore display & wake lock", _ANSI_CYAN, False),
             ("  3", "Cấu hình Optimizer, FFlags (allowlist-safe) & Screen-Check", _ANSI_CYAN, False),
             ("  4", "Kiểm tra màn hình ngay (screencap hoặc PNG) / Run Screen Check", _ANSI_CYAN, False),
+            ("  5", "Auto RAM Cleaner (Low-GFX + Auto Trim) / Bật-Tắt (giữ FPS)", _ANSI_GREEN, False),
+            ("  6", "Xả RAM ngay (am send-trim-memory) / Trim running RAM now", _ANSI_CYAN, False),
             ("  0", "Quay lại / Back", _ANSI_YELLOW, False),
         ],
         use_color=_menu_color_active(),
@@ -2500,14 +2512,17 @@ def menu_display_optimizer(
             print(f"Invalid optimizer/screen-check value: {exc}", file=sys.stderr)
             return
 
-        cfg.optimizer = OptimizerConfig(
-            apply_on_start=apply_start,
-            wm_size=wm_size,
-            wm_density=wm_density,
-            disable_animations=dis_anim,
-            trim_caches=trim_c,
-            wake_lock=w_lock,
-            fflags_allowlist_safe=fflags,
+        cfg.optimizer = _preserve_ram_cleaner_fields(
+            OptimizerConfig(
+                apply_on_start=apply_start,
+                wm_size=wm_size,
+                wm_density=wm_density,
+                disable_animations=dis_anim,
+                trim_caches=trim_c,
+                wake_lock=w_lock,
+                fflags_allowlist_safe=fflags,
+            ),
+            opt,
         )
         cfg.enable_screen_check = enable_sc
         cfg.screen_check_tap_reconnect = tap_sc
@@ -2559,6 +2574,7 @@ def menu_display_optimizer(
                         endpoint=None,
                         fps_cap=fps_cap,
                         black_screen=black_screen,
+                        low_gfx=bool(getattr(cfg.optimizer, "lua_low_gfx", False)),
                         script_url=script_url,
                         both_ext=True,
                         dry_run=dry_ans,
@@ -2584,6 +2600,37 @@ def menu_display_optimizer(
                 rish_path=default_rish,
             )
         )
+        return
+    if choice == "5":
+        cfg_file = _prompt(cli, "Đường dẫn config.json / Config path", default_cfg)
+        _simple_ram_cleaner_action(
+            cli,
+            cfg_file,
+            default_backend,
+            default_serial,
+            default_rish,
+            default_mock,
+        )
+        return
+    if choice == "6":
+        width = get_responsive_menu_width(max_width=62, min_width=32)
+        cfg_file = _prompt(cli, "Đường dẫn config.json / Config path", default_cfg)
+        cfg = _load_config_or_print(cli, cfg_file)
+        if cfg is None:
+            return
+        backend_inst, backend_err = _resolve_menu_backend(
+            cli,
+            cfg,
+            default_backend,
+            default_serial,
+            default_rish,
+            default_mock,
+            probe_env=True,
+        )
+        if backend_inst is None:
+            _print(cli, _truncate_line(f"[WARN] {backend_err or 'Không có backend khả dụng.'}", width))
+            return
+        _run_one_shot_ram_trim(cli, cfg, backend_inst, width)
         return
 
     _print(cli, f"Lựa chọn không hợp lệ / Unknown choice: {choice!r}")
@@ -3788,6 +3835,10 @@ def _assign_workspace_for_package(
         return None
     if len(shared_ws) == 1:
         return shared_ws[0]
+    if "delt" in pkg.lower():
+        delta_shared_ws = next((w for w in shared_ws if "delta" in w.lower()), None)
+        if delta_shared_ws is not None:
+            return delta_shared_ws
     if pkg_index < len(shared_ws):
         return shared_ws[pkg_index]
     return shared_ws[0]
@@ -4427,6 +4478,7 @@ def run_quick_setup_wizard(
                 auth_token=cfg.server.auth_token or "",
                 fps_cap=fps_cap,
                 black_screen=black_screen,
+                low_gfx=bool(getattr(cfg.optimizer, "lua_low_gfx", False)),
                 custom_script_url=custom_script_url,
             )
             for row in deploy_results:
@@ -4523,6 +4575,18 @@ def _resolve_menu_backend(
             return None, str(exc)
 
     if cfg is not None and cfg.backend_mode != BackendMode.AUTO:
+        if cfg.backend_mode == BackendMode.TERMUX_BASIC and callable(detect_fn):
+            try:
+                probe_report = detect_fn(
+                    adb_serial=eff_serial,
+                    rish_path=eff_rish,
+                    probe=probe_env,
+                )
+                probe_rec = str(getattr(probe_report, "recommended_mode", "") or "").strip().lower()
+                if probe_rec in (BackendMode.ROOT.value, BackendMode.SHIZUKU.value):
+                    return create_backend_fn(probe_rec, adb_serial=eff_serial, rish_path=eff_rish), None
+            except Exception:
+                pass
         adb_unavailable_on_termux = (
             cfg.backend_mode == BackendMode.ADB
             and _is_termux_shell_env()
@@ -4708,9 +4772,10 @@ def _parse_shouko_game_input(
 
     low = text.lower()
     if "/share" in low or "share_links" in low:
-        share_code, _ = parse_share_link_input(text)
+        share_code, share_type = parse_share_link_input(text)
+        stored_share = share_code if share_type == "Server" else text
         pid = existing.place_id if (existing and existing.place_id > 0) else 0
-        return JoinMode.SHARE_LINK, pid, None, None, share_code
+        return JoinMode.SHARE_LINK, pid, None, None, stored_share
 
     if "privateserverlinkcode=" in low or "linkcode=" in low:
         parsed_pid, ps_code = parse_private_server_input(text)
@@ -5137,6 +5202,7 @@ def _shouko_setup_clone_tabs(
                 endpoint=None,
                 fps_cap=fps_cap,
                 black_screen=black_screen,
+                low_gfx=bool(getattr(cfg.optimizer, "lua_low_gfx", False)),
                 script_url=script_url,
                 both_ext=True,
                 dry_run=False,
@@ -5286,14 +5352,17 @@ def _shouko_freeform_and_optimize(
                 print(f"Invalid optimizer setting: {exc}", file=sys.stderr)
                 return
 
-            cfg.optimizer = OptimizerConfig(
-                apply_on_start=apply_start,
-                wm_size=opt.wm_size,
-                wm_density=opt.wm_density,
-                disable_animations=dis_anim,
-                trim_caches=trim_c,
-                wake_lock=w_lock,
-                fflags_allowlist_safe=fflags,
+            cfg.optimizer = _preserve_ram_cleaner_fields(
+                OptimizerConfig(
+                    apply_on_start=apply_start,
+                    wm_size=opt.wm_size,
+                    wm_density=opt.wm_density,
+                    disable_animations=dis_anim,
+                    trim_caches=trim_c,
+                    wake_lock=w_lock,
+                    fflags_allowlist_safe=fflags,
+                ),
+                opt,
             )
             cfg.enable_screen_check = enable_sc
             cfg.screen_check_tap_reconnect = tap_sc
@@ -6742,7 +6811,14 @@ def _simple_parse_target_input(
     if detected is not None:
         d_mode = JoinMode(str(detected["join_mode"]))
         if d_mode == JoinMode.SHARE_LINK:
-            return JoinMode.SHARE_LINK, 0, None, None, str(detected["share_code"])
+            share_code = str(detected["share_code"])
+            share_type = str(detected.get("share_type") or "Server").strip() or "Server"
+            stored_share = (
+                share_code
+                if share_type == "Server"
+                else str(detected.get("canonical_url") or text)
+            )
+            return JoinMode.SHARE_LINK, 0, None, None, stored_share
         if d_mode == JoinMode.PRIVATE_SERVER_LINK:
             det_pid = detected.get("place_id")
             if det_pid and int(det_pid) > 0:
@@ -6787,6 +6863,159 @@ def _simple_parse_target_input(
     return _parse_shouko_game_input(text, cli, existing=existing)
 
 
+_RAM_CLEANER_DEFAULT_THRESHOLD = 82.0
+_RAM_CLEANER_DEFAULT_INTERVAL_SEC = 900.0
+_RAM_CLEANER_MIN_MB = 256
+_RAM_CLEANER_MAX_MB = 16384
+
+
+def _is_ram_cleaner_active(opt: Optional[OptimizerConfig]) -> bool:
+    if opt is None:
+        return False
+    return bool(getattr(opt, "auto_ram_cleaner", False)) or bool(getattr(opt, "lua_low_gfx", False))
+
+
+def _apply_ram_cleaner_fields(
+    dst: OptimizerConfig,
+    *,
+    auto_ram_cleaner: bool,
+    lua_low_gfx: bool,
+    ram_trim_threshold_percent: float = _RAM_CLEANER_DEFAULT_THRESHOLD,
+    ram_trim_interval_sec: float = _RAM_CLEANER_DEFAULT_INTERVAL_SEC,
+    max_account_ram_mb: int = 0,
+) -> OptimizerConfig:
+    dst.auto_ram_cleaner = bool(auto_ram_cleaner)
+    dst.lua_low_gfx = bool(lua_low_gfx)
+    dst.ram_trim_threshold_percent = float(ram_trim_threshold_percent)
+    dst.ram_trim_interval_sec = float(ram_trim_interval_sec)
+    dst.max_account_ram_mb = int(max_account_ram_mb)
+    return dst
+
+
+def _preserve_ram_cleaner_fields(dst: OptimizerConfig, src: Optional[OptimizerConfig]) -> OptimizerConfig:
+    if src is None:
+        return dst
+    return _apply_ram_cleaner_fields(
+        dst,
+        auto_ram_cleaner=bool(getattr(src, "auto_ram_cleaner", False)),
+        lua_low_gfx=bool(getattr(src, "lua_low_gfx", False)),
+        ram_trim_threshold_percent=float(
+            getattr(src, "ram_trim_threshold_percent", _RAM_CLEANER_DEFAULT_THRESHOLD)
+        ),
+        ram_trim_interval_sec=float(
+            getattr(src, "ram_trim_interval_sec", _RAM_CLEANER_DEFAULT_INTERVAL_SEC)
+        ),
+        max_account_ram_mb=int(getattr(src, "max_account_ram_mb", 0)),
+    )
+
+
+def _parse_max_account_ram_mb(raw: str, *, default: int = 0) -> int:
+    text = raw.strip()
+    if not text:
+        return default
+    low = text.lower()
+    if low in ("0", "off", "none", "tat", "tắt", "-"):
+        return 0
+    val = int(text)
+    if val == 0:
+        return 0
+    if not (_RAM_CLEANER_MIN_MB <= val <= _RAM_CLEANER_MAX_MB):
+        raise ValueError(
+            f"max_account_ram_mb must be 0 or in [{_RAM_CLEANER_MIN_MB}, {_RAM_CLEANER_MAX_MB}], got {val}"
+        )
+    return val
+
+
+def _run_one_shot_ram_trim(
+    cli: Any,
+    cfg: Optional[PotatoConfig],
+    backend_inst: Optional[PrivilegeBackend],
+    width: int,
+) -> None:
+    if backend_inst is None:
+        _print(cli, _truncate_line("[WARN] Không có backend khả dụng để xả RAM.", width))
+        return
+    pkgs: list[str] = []
+    if cfg is not None:
+        pkgs = list(dict.fromkeys(a.package_name for a in cfg.accounts if a.enabled and a.package_name))
+        if not pkgs:
+            pkgs = list(dict.fromkeys(a.package_name for a in cfg.accounts if a.package_name))
+    if not pkgs:
+        prefixes = (
+            list(cfg.package_prefixes)
+            if (cfg is not None and cfg.package_prefixes)
+            else ["com.roblox", "zam.delt"]
+        )
+        pkgs = _list_roblox_and_clone_packages(backend_inst, prefixes=prefixes)
+    if not pkgs:
+        _print(cli, _truncate_line("[INFO] Chưa có app Roblox/Clone để xả RAM.", width))
+        return
+    if not getattr(backend_inst, "can_force_stop", False):
+        _print(
+            cli,
+            f"[INFO] Chế độ {backend_inst.name} (Non-Root): xả RAM (am send-trim-memory) cần Root/Shizuku/ADB; Lua Low-GFX vẫn hoạt động.",
+        )
+        return
+    try:
+        steps = trim_running_packages_memory(
+            backend_inst,
+            pkgs,
+            level="RUNNING_CRITICAL",
+            kill_background=True,
+        )
+    except Exception as exc:
+        _print(cli, f"[WARN] Xả RAM thất bại: {exc}")
+        return
+    ok_n = sum(1 for r in steps if getattr(r, "ok", False))
+    total_n = len(steps)
+    if ok_n > 0:
+        _print(cli, f"[OK] Đã xả RAM ({len(pkgs)} app): {ok_n}/{total_n} bước thành công.")
+    else:
+        first_err = next(
+            (str(getattr(r, "detail", "") or "") for r in steps if not getattr(r, "ok", False)),
+            "",
+        )
+        suffix = f" ({first_err})" if first_err else ""
+        _print(cli, f"[WARN] Xả RAM: 0/{total_n} bước thành công{suffix}.")
+
+
+def _bridge_supports_prompt_reconnect_click() -> bool:
+    """Return True when ``render_customized_bridge_luau`` exposes ``prompt_reconnect_click``."""
+    try:
+        mod = sys.modules.get("potato_rejoin.setup_wizard") or importlib.import_module(
+            "potato_rejoin.setup_wizard"
+        )
+        fn = getattr(mod, "render_customized_bridge_luau", None)
+        if not callable(fn):
+            return False
+        return "prompt_reconnect_click" in inspect.signature(fn).parameters
+    except (TypeError, ValueError, ImportError):
+        return False
+
+
+def _call_deploy_lua_bridge(
+    template_arg: Optional[Path],
+    target_dirs: Sequence[str],
+    *,
+    prompt_reconnect_click: bool = False,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Invoke ``deploy_lua_bridge`` with a safe fallback for optional ``prompt_reconnect_click``."""
+    if prompt_reconnect_click and _bridge_supports_prompt_reconnect_click():
+        try:
+            return deploy_lua_bridge(
+                template_arg,
+                target_dirs,
+                prompt_reconnect_click=True,
+                **kwargs,
+            )
+        except (TypeError, ValueError) as exc:
+            msg = str(exc)
+            if "prompt_reconnect_click" not in msg and "ENABLE_PROMPT_RECONNECT_CLICK" not in msg:
+                raise
+    return deploy_lua_bridge(template_arg, target_dirs, **kwargs)
+
+
 def _simple_deploy_bridge_auto(
     cli: Any,
     cfg: PotatoConfig,
@@ -6795,30 +7024,98 @@ def _simple_deploy_bridge_auto(
     *,
     black_screen: bool = False,
     fps_cap: int = 0,
+    low_gfx: Optional[bool] = None,
+    prompt_reconnect_click: Optional[bool] = None,
     width: int = 44,
 ) -> None:
-    autoexec_dirs = list(dict.fromkeys(str(d["autoexec"]) for d in discovered if d.get("autoexec")))
-    if not autoexec_dirs:
+    acc_by_pkg: dict[str, AccountProfile] = {}
+    for acc in cfg.accounts:
+        pkg_key = (acc.package_name or "").strip()
+        if not pkg_key:
+            continue
+        if pkg_key not in acc_by_pkg or acc.enabled:
+            acc_by_pkg[pkg_key] = acc
+
+    ordered_dirs: list[str] = []
+    scoped_by_dir: dict[str, tuple[str, str]] = {}
+    for entry in discovered:
+        raw_ae = entry.get("autoexec")
+        if not raw_ae:
+            continue
+        ae_dir = str(raw_ae).strip()
+        if not ae_dir:
+            continue
+        if ae_dir not in ordered_dirs:
+            ordered_dirs.append(ae_dir)
+        if entry.get("scoped_storage") and entry.get("package_name"):
+            pkg_name = str(entry["package_name"]).strip()
+            matched_acc = acc_by_pkg.get(pkg_name)
+            if matched_acc is not None:
+                scoped_by_dir[ae_dir] = (matched_acc.id, pkg_name)
+
+    if not ordered_dirs:
         _print(cli, _truncate_line("[INFO] Chưa thấy thư mục Autoexecute (mở Delta 1 lần rồi cài mục 5).", width))
         return
+
+    shared_dirs = [d for d in ordered_dirs if d not in scoped_by_dir]
+    scoped_targets = [
+        (d, scoped_by_dir[d][0], scoped_by_dir[d][1])
+        for d in ordered_dirs
+        if d in scoped_by_dir
+    ]
+
+    eff_low_gfx = bool(getattr(cfg.optimizer, "lua_low_gfx", False)) if low_gfx is None else bool(low_gfx)
+    if prompt_reconnect_click is None:
+        eff_prompt_reconnect = bool(
+            backend_inst is not None
+            and not getattr(backend_inst, "can_force_stop", True)
+            and getattr(backend_inst, "name", "") != BackendMode.MOCK.value
+        )
+    else:
+        eff_prompt_reconnect = bool(prompt_reconnect_click)
+
     host = "127.0.0.1" if cfg.server.host in ("0.0.0.0", "::", "") else cfg.server.host
     endpoint = f"http://{host}:{cfg.server.port}"
     source_luau = default_bridge_source_path()
     template_arg: Optional[Path] = source_luau if source_luau.is_file() else None
+    common_opts: dict[str, Any] = {
+        "backend": backend_inst,
+        "also_write_lua_ext": True,
+        "dry_run": False,
+        "http_endpoint": endpoint,
+        "auth_token": cfg.server.auth_token or "",
+        "fps_cap": fps_cap,
+        "black_screen": black_screen,
+        "low_gfx": eff_low_gfx,
+    }
     try:
-        rows = deploy_lua_bridge(
-            template_arg,
-            autoexec_dirs,
-            backend=backend_inst,
-            also_write_lua_ext=True,
-            dry_run=False,
-            http_endpoint=endpoint,
-            auth_token=cfg.server.auth_token or "",
-            fps_cap=fps_cap,
-            black_screen=black_screen,
-        )
+        rows: list[dict[str, Any]] = []
+        if shared_dirs:
+            rows.extend(
+                _call_deploy_lua_bridge(
+                    template_arg,
+                    shared_dirs,
+                    prompt_reconnect_click=eff_prompt_reconnect,
+                    **common_opts,
+                )
+            )
+        for ae_dir, acc_id, pkg_name in scoped_targets:
+            rows.extend(
+                _call_deploy_lua_bridge(
+                    template_arg,
+                    [ae_dir],
+                    prompt_reconnect_click=eff_prompt_reconnect,
+                    account_id=acc_id,
+                    package_hint=pkg_name,
+                    **common_opts,
+                )
+            )
         ok_n = sum(1 for r in rows if r.get("ok"))
-        _print(cli, _truncate_line(f"[OK] Lua Bridge: {ok_n}/{len(rows)} file -> Autoexecute", width))
+        if eff_low_gfx:
+            suffix = " [Low-GFX, FPS=0]" if fps_cap == 0 else " [Low-GFX]"
+            _print(cli, _truncate_line(f"[OK] Lua Bridge: {ok_n}/{len(rows)} file{suffix}", width))
+        else:
+            _print(cli, _truncate_line(f"[OK] Lua Bridge: {ok_n}/{len(rows)} file -> Autoexecute", width))
         for r in rows:
             if not r.get("ok"):
                 _print(cli, _truncate_line(f"  [WARN] {r.get('path')}: {r.get('error') or 'failed'}", width))
@@ -6834,6 +7131,8 @@ def _simple_launch_watchdog(
     default_serial: Optional[str],
     default_rish: Optional[str],
     default_mock: bool,
+    *,
+    resolved_backend_name: Optional[str] = None,
 ) -> None:
     _warn_watchdog_config_readiness(
         cli,
@@ -6857,34 +7156,111 @@ def _simple_launch_watchdog(
         default_mock or cfg.backend_mode == BackendMode.MOCK,
     )
     eff_backend = default_backend
-    if not run_mock and not eff_backend and adb_unavailable_on_termux:
-        resolved_b, _ = _resolve_menu_backend(
-            cli,
-            cfg,
-            default_backend,
-            default_serial,
-            default_rish,
-            default_mock,
-            probe_env=True,
-        )
-        if resolved_b is not None:
-            eff_backend = resolved_b.name
-            _print(cli, f"[INFO] Chuyển backend 'adb' -> '{eff_backend}' (Termux không có adb).")
+    active_backend_name = (eff_backend or resolved_backend_name or cfg.backend_mode.value).strip().lower()
+    detected_is_android = False
+    if not run_mock and not eff_backend:
+        if adb_unavailable_on_termux:
+            resolved_b, _ = _resolve_menu_backend(
+                cli,
+                cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+                probe_env=True,
+            )
+            if resolved_b is not None:
+                eff_backend = resolved_b.name
+                active_backend_name = resolved_b.name.strip().lower()
+                _print(cli, f"[INFO] Chuyển backend 'adb' -> '{eff_backend}' (Termux không có adb).")
+        elif cfg.backend_mode == BackendMode.TERMUX_BASIC:
+            resolved_b, _ = _resolve_menu_backend(
+                cli,
+                cfg,
+                default_backend,
+                default_serial,
+                default_rish,
+                default_mock,
+                probe_env=True,
+            )
+            if resolved_b is not None:
+                active_backend_name = resolved_b.name.strip().lower()
+                if active_backend_name in (BackendMode.ROOT.value, BackendMode.SHIZUKU.value):
+                    eff_backend = resolved_b.name
+                    _print(cli, f"[INFO] Phát hiện '{eff_backend}' — tự nâng cấp từ 'termux_basic'.")
+        elif active_backend_name == BackendMode.AUTO.value:
+            detect_fn = getattr(cli, "detect_environment", None)
+            if callable(detect_fn):
+                try:
+                    env_rep = detect_fn(
+                        adb_serial=default_serial or cfg.adb_serial,
+                        rish_path=default_rish or cfg.rish_path,
+                        probe=True,
+                    )
+                    rec_name = str(getattr(env_rep, "recommended_mode", "") or "").strip().lower()
+                    if rec_name:
+                        active_backend_name = rec_name
+                    detected_is_android = bool(getattr(env_rep, "is_android", False))
+                except Exception:
+                    pass
 
-    cli._cmd_run(
-        argparse.Namespace(
-            config=str(cfg_path),
-            check_method=None,
-            mock=run_mock,
-            once=False,
-            no_tui=False,
-            no_dashboard=False,
-            open_browser=False,
-            backend=eff_backend,
-            adb_serial=default_serial or cfg.adb_serial,
-            rish_path=default_rish or cfg.rish_path,
-        )
+    is_android_env = (
+        _is_termux_shell_env()
+        or detected_is_android
+        or (os.name != "nt" and Path("/system/build.prop").is_file())
     )
+    if not run_mock and active_backend_name == BackendMode.TERMUX_BASIC.value and is_android_env:
+        _print(
+            cli,
+            '[HINT] Android 10+: cấp cho Termux quyền "Hiển thị trên các ứng dụng khác" '
+            "(Display over other apps) để tự mở lại tab từ nền.",
+        )
+
+    wake_lock_active = False
+    if (
+        not run_mock
+        and active_backend_name != BackendMode.MOCK.value
+        and shutil.which("termux-wake-lock")
+    ):
+        try:
+            res = subprocess.run(
+                ["termux-wake-lock"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            wake_lock_active = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            wake_lock_active = False
+
+    try:
+        cli._cmd_run(
+            argparse.Namespace(
+                config=str(cfg_path),
+                check_method=None,
+                mock=run_mock,
+                once=False,
+                no_tui=False,
+                no_dashboard=False,
+                open_browser=False,
+                backend=eff_backend,
+                adb_serial=default_serial or cfg.adb_serial,
+                rish_path=default_rish or cfg.rish_path,
+            )
+        )
+    finally:
+        if wake_lock_active and shutil.which("termux-wake-unlock"):
+            try:
+                subprocess.run(
+                    ["termux-wake-unlock"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
 
 
 def _simple_one_step_setup_and_run(
@@ -6993,6 +7369,21 @@ def _simple_one_step_setup_and_run(
     except ValueError:
         black_screen = False
 
+    enable_ram_cleaner = True
+    try:
+        enable_ram_cleaner = _parse_bool_input(
+            _prompt_optional_with_eof(
+                cli,
+                "Bat don RAM nhe (Low-GFX + Auto Trim, giu FPS)? (Y/n)",
+                "y",
+            ),
+            default=True,
+        )
+    except ValueError:
+        enable_ram_cleaner = (
+            _is_ram_cleaner_active(existing_cfg.optimizer) if existing_cfg is not None else True
+        )
+
     cookie_out_dir = cfg_path.resolve().parent / ".cookies"
     synced_by_pkg: dict[str, dict[str, Any]] = {}
     pasted_entries: list[dict[str, Optional[str]]] = []
@@ -7003,12 +7394,18 @@ def _simple_one_step_setup_and_run(
                 _print(cli, _truncate_line("[WARN] 'auto' cần Root; giữ cookie hiện có.", width))
             else:
                 try:
+                    effective_users_url = os.environ.get("POTATO_USERS_BASE_URL")
+                    auth_client = (
+                        AuthClient(base_url=effective_users_url)
+                        if effective_users_url
+                        else AuthClient()
+                    )
                     sync_rows = sync_cookies_from_device_clones(
                         backend_inst,
                         packages,
-                        auth_client=None,
+                        auth_client=auth_client,
                         out_dir=cookie_out_dir,
-                        verify_api=False,
+                        verify_api=True,
                         include_raw=False,
                     )
                     guest_pkgs: list[str] = []
@@ -7105,10 +7502,35 @@ def _simple_one_step_setup_and_run(
             )
         )
 
-    try:
-        cfg_backend = BackendMode(backend_inst.name)
-    except ValueError:
-        cfg_backend = BackendMode.MOCK if use_mock_now else BackendMode.AUTO
+    explicit_backend = (default_backend or "").strip().lower()
+    if use_mock_now or getattr(backend_inst, "name", "") == BackendMode.MOCK.value:
+        cfg_backend = BackendMode.MOCK
+    elif explicit_backend and explicit_backend != BackendMode.AUTO.value:
+        try:
+            cfg_backend = BackendMode(explicit_backend)
+        except ValueError:
+            cfg_backend = BackendMode.AUTO
+    else:
+        cfg_backend = BackendMode.AUTO
+
+    opt_cfg = (
+        existing_cfg.optimizer
+        if existing_cfg is not None
+        else OptimizerConfig(apply_on_start=False, wake_lock=True)
+    )
+    opt_cfg.wake_lock = True
+    _apply_ram_cleaner_fields(
+        opt_cfg,
+        auto_ram_cleaner=enable_ram_cleaner,
+        lua_low_gfx=enable_ram_cleaner,
+        ram_trim_threshold_percent=float(
+            getattr(opt_cfg, "ram_trim_threshold_percent", _RAM_CLEANER_DEFAULT_THRESHOLD)
+        ),
+        ram_trim_interval_sec=float(
+            getattr(opt_cfg, "ram_trim_interval_sec", _RAM_CLEANER_DEFAULT_INTERVAL_SEC)
+        ),
+        max_account_ram_mb=int(getattr(opt_cfg, "max_account_ram_mb", 0)),
+    )
 
     cfg = PotatoConfig(
         tool_name=existing_cfg.tool_name if existing_cfg else "Potato Rejoin",
@@ -7126,7 +7548,7 @@ def _simple_one_step_setup_and_run(
         run_duration_minutes=existing_cfg.run_duration_minutes if existing_cfg else None,
         enable_screen_check=existing_cfg.enable_screen_check if existing_cfg else False,
         accounts=new_accounts,
-        optimizer=existing_cfg.optimizer if existing_cfg else OptimizerConfig(apply_on_start=False, wake_lock=True),
+        optimizer=opt_cfg,
         server=existing_cfg.server if existing_cfg else ServerConfig(host="127.0.0.1", port=8787),
         webhook=existing_cfg.webhook if existing_cfg else WebhookConfig(),
         discord_bot=existing_cfg.discord_bot if existing_cfg else DiscordBotConfig(),
@@ -7143,8 +7565,15 @@ def _simple_one_step_setup_and_run(
         discovered,
         backend_inst,
         black_screen=black_screen,
+        fps_cap=0,
+        low_gfx=bool(getattr(cfg.optimizer, "lua_low_gfx", False)),
         width=width,
     )
+    if enable_ram_cleaner and not getattr(backend_inst, "can_force_stop", False):
+        _print(
+            cli,
+            f"[INFO] Chế độ {backend_inst.name} (Non-Root): Lua Low-GFX vẫn chạy; Auto Trim RAM cần Root/Shizuku/ADB.",
+        )
 
     start_ans = _prompt_optional_with_eof(cli, "Chạy Auto-Rejoin ngay? (Y/n)", "y").strip().lower()
     if start_ans in ("", "y", "yes"):
@@ -7156,6 +7585,7 @@ def _simple_one_step_setup_and_run(
             default_serial,
             default_rish,
             bool(use_mock_now or cfg.backend_mode == BackendMode.MOCK),
+            resolved_backend_name=backend_inst.name,
         )
 
 
@@ -7537,6 +7967,190 @@ def _simple_background_menu(
     _print(cli, _truncate_line(f"Lựa chọn không hợp lệ: {sub!r}", width))
 
 
+def _simple_ram_cleaner_action(
+    cli: Any,
+    default_cfg: str,
+    default_backend: Optional[str],
+    default_serial: Optional[str],
+    default_rish: Optional[str],
+    default_mock: bool,
+) -> None:
+    """Minimalist 1-key Auto RAM Cleaner & Lua Low-GFX toggle / one-shot trim (`FPS_CAP = 0`)."""
+    width = get_responsive_menu_width(max_width=62, min_width=32)
+    cfg_path = Path(default_cfg)
+    if not cfg_path.is_file():
+        _print(cli, _truncate_line("[INFO] Chưa có config.json — chạy [1] Cài 1 bước trước.", width))
+        return
+    cfg = _load_config_or_print(cli, str(cfg_path))
+    if cfg is None:
+        return
+
+    opt = cfg.optimizer
+    auto_on = bool(getattr(opt, "auto_ram_cleaner", False))
+    low_gfx_on = bool(getattr(opt, "lua_low_gfx", False))
+    cur_thr = float(getattr(opt, "ram_trim_threshold_percent", _RAM_CLEANER_DEFAULT_THRESHOLD))
+    cur_iv = float(getattr(opt, "ram_trim_interval_sec", _RAM_CLEANER_DEFAULT_INTERVAL_SEC))
+    cur_mb = int(getattr(opt, "max_account_ram_mb", 0))
+
+    backend_inst, _ = _resolve_menu_backend(
+        cli,
+        cfg,
+        default_backend,
+        default_serial,
+        default_rish,
+        default_mock,
+        probe_env=False,
+    )
+    is_non_root = (
+        (backend_inst is not None and not getattr(backend_inst, "can_force_stop", False))
+        or (backend_inst is None and cfg.backend_mode == BackendMode.TERMUX_BASIC)
+    )
+    mode_name = backend_inst.name if backend_inst is not None else cfg.backend_mode.value
+    pkgs = [a.package_name for a in cfg.accounts if a.package_name]
+
+    if not auto_on and not low_gfx_on:
+        raw_mb = _prompt_optional_with_eof(
+            cli,
+            "Gioi han RAM moi tab MB [0 = tat, vd 1400]",
+            "0",
+        )
+        try:
+            max_mb = _parse_max_account_ram_mb(raw_mb, default=0)
+        except ValueError as exc:
+            print(f"Invalid max_account_ram_mb: {exc}", file=sys.stderr)
+            return
+
+        _apply_ram_cleaner_fields(
+            opt,
+            auto_ram_cleaner=True,
+            lua_low_gfx=True,
+            ram_trim_threshold_percent=_RAM_CLEANER_DEFAULT_THRESHOLD,
+            ram_trim_interval_sec=_RAM_CLEANER_DEFAULT_INTERVAL_SEC,
+            max_account_ram_mb=max_mb,
+        )
+        if _save_config_or_print(cli, cfg, str(cfg_path)) is None:
+            return
+
+        discovered = discover_executor_paths(backend=backend_inst, packages=pkgs or None)
+        if any(d.get("autoexec") for d in discovered):
+            _simple_deploy_bridge_auto(
+                cli,
+                cfg,
+                discovered,
+                backend_inst,
+                black_screen=False,
+                fps_cap=0,
+                low_gfx=True,
+                width=width,
+            )
+        else:
+            _print(cli, _truncate_line("[INFO] Chưa thấy Autoexecute (mở Executor rồi cài mục 5).", width))
+
+        mb_lbl = f"{max_mb}MB" if max_mb > 0 else "0 (tat)"
+        _print(
+            cli,
+            f"[OK] Đã bật Dọn RAM (Low-GFX + Auto Trim 82%/15p, max={mb_lbl}) — FPS giữ nguyên (0).",
+        )
+        if is_non_root:
+            _print(
+                cli,
+                f"[INFO] Chế độ {mode_name} (Non-Root): Lua Low-GFX vẫn chạy; Auto Trim RAM cần Root/Shizuku/ADB.",
+            )
+        return
+
+    mb_lbl = f"{cur_mb}MB" if cur_mb > 0 else "tat"
+    iv_min = max(1, round(cur_iv / 60.0))
+    _print(
+        cli,
+        f"Dọn RAM: ON | Low-GFX={'ON' if low_gfx_on else 'OFF'} | "
+        f"AutoTrim={'ON' if auto_on else 'OFF'} ({cur_thr:.0f}%/{iv_min}p) | "
+        f"max={mb_lbl} | FPS giữ nguyên (0)",
+    )
+    _print_menu_block(
+        cli,
+        "--- Dọn RAM (Auto Cleaner & Low-GFX) ---",
+        [
+            ("  1", "Tắt Auto RAM Cleaner & Lua Low-GFX", _ANSI_YELLOW, False),
+            ("  2", "Đổi ngưỡng max_ram_mb / Xả RAM ngay", _ANSI_CYAN, False),
+            ("  0", "Quay lại", _ANSI_RED, False),
+        ],
+        use_color=_menu_color_active(),
+        max_width=width,
+    )
+    sub = _prompt(cli, "Chọn [0-2]", "0").strip().lower()
+    if sub in ("0", ""):
+        return
+    if sub == "1":
+        _apply_ram_cleaner_fields(
+            opt,
+            auto_ram_cleaner=False,
+            lua_low_gfx=False,
+            ram_trim_threshold_percent=cur_thr,
+            ram_trim_interval_sec=cur_iv,
+            max_account_ram_mb=cur_mb,
+        )
+        if _save_config_or_print(cli, cfg, str(cfg_path)) is None:
+            return
+        discovered = discover_executor_paths(backend=backend_inst, packages=pkgs or None)
+        if any(d.get("autoexec") for d in discovered):
+            _simple_deploy_bridge_auto(
+                cli,
+                cfg,
+                discovered,
+                backend_inst,
+                black_screen=False,
+                fps_cap=0,
+                low_gfx=False,
+                width=width,
+            )
+        _print(cli, "[OK] Đã tắt Dọn RAM & Lua Low-GFX — FPS giữ nguyên (0).")
+        return
+    if sub == "2":
+        raw_mb = _prompt_optional_with_eof(
+            cli,
+            f"max_account_ram_mb [0 = tat, vd 1400, Enter=giu {cur_mb}]",
+            str(cur_mb),
+        )
+        try:
+            new_mb = _parse_max_account_ram_mb(raw_mb, default=cur_mb)
+        except ValueError as exc:
+            print(f"Invalid max_account_ram_mb: {exc}", file=sys.stderr)
+            return
+        if new_mb != cur_mb:
+            _apply_ram_cleaner_fields(
+                opt,
+                auto_ram_cleaner=auto_on,
+                lua_low_gfx=low_gfx_on,
+                ram_trim_threshold_percent=cur_thr,
+                ram_trim_interval_sec=cur_iv,
+                max_account_ram_mb=new_mb,
+            )
+            if _save_config_or_print(cli, cfg, str(cfg_path)) is None:
+                return
+            _print(cli, f"[OK] Đã lưu max_account_ram_mb={new_mb} (FPS giữ nguyên (0)).")
+        try:
+            trim_now = _parse_bool_input(
+                _prompt_optional_with_eof(cli, "Xả RAM ngay bây giờ? (Y/n)", "y"),
+                default=True,
+            )
+        except ValueError:
+            trim_now = False
+        if trim_now:
+            if backend_inst is None:
+                backend_inst, _ = _resolve_menu_backend(
+                    cli,
+                    cfg,
+                    default_backend,
+                    default_serial,
+                    default_rish,
+                    default_mock,
+                    probe_env=True,
+                )
+            _run_one_shot_ram_trim(cli, cfg, backend_inst, width)
+        return
+    _print(cli, _truncate_line(f"Lựa chọn không hợp lệ: {sub!r}", width))
+
+
 def run_simple_menu(
     args_or_config: str | Path | argparse.Namespace = "config.json",
     *,
@@ -7615,17 +8229,19 @@ def run_simple_menu(
         else:
             mode_lbl = "auto"
 
-        if cfg_obj is not None:
-            en = sum(1 for a in cfg_obj.accounts if a.enabled)
-            cfg_lbl = f"{en}/{len(cfg_obj.accounts)} nick"
-        elif cfg_err is not None:
-            cfg_lbl = "config loi JSON"
-        else:
-            cfg_lbl = "chua cai (bam 1)"
-
         border = "=" * width
         title_line = _truncate_line(f" Potato Rejoin v{version} (Simple)", width)
-        stat_line = _truncate_line(f" Mode: {mode_lbl} | {cfg_lbl}", width)
+        if cfg_obj is not None:
+            en = sum(1 for a in cfg_obj.accounts if a.enabled)
+            ram_tag = "RAM:ON" if _is_ram_cleaner_active(cfg_obj.optimizer) else "RAM:OFF"
+            stat_raw = f" Mode: {mode_lbl} | {en}/{len(cfg_obj.accounts)} nick | {ram_tag}"
+            if len(stat_raw) > width:
+                stat_raw = f" {mode_lbl} | {en}/{len(cfg_obj.accounts)} | {ram_tag}"
+            stat_line = _truncate_line(stat_raw, width)
+        elif cfg_err is not None:
+            stat_line = _truncate_line(f" Mode: {mode_lbl} | config loi JSON", width)
+        else:
+            stat_line = _truncate_line(f" Mode: {mode_lbl} | chua cai (bam 1)", width)
 
         _print(cli, "")
         if color_on:
@@ -7665,18 +8281,18 @@ def run_simple_menu(
             use_color=color_on,
             max_width=width,
         )
-        footer_text = "a. Đầy đủ (12) | s. Shouko (20) | 0. Thoát"
+        footer_text = "r. Dọn RAM | a. Đủ | s. Shouko | 0. Thoát"
         if len(footer_text) <= width:
             _print(cli, f"{_ANSI_DIM}{footer_text}{_ANSI_RESET}" if color_on else footer_text)
         else:
             for fline in (
-                _truncate_line("a. Menu đầy đủ (12) | s. Shouko (20)", width),
+                _truncate_line("r. Dọn RAM | a. Đủ | s. Shouko", width),
                 _truncate_line("0. Thoát", width),
             ):
                 _print(cli, f"{_ANSI_DIM}{fline}{_ANSI_RESET}" if color_on else fline)
 
         try:
-            choice = _prompt(cli, "Chọn [1-6, a, s, 0] hoặc dán link", "0")
+            choice = _prompt(cli, "Chọn [1-6, r, a, s, 0] / dán link", "0")
         except (EOFError, KeyboardInterrupt):
             _print(cli, "")
             _print(cli, "Đã thoát Potato Rejoin / Exited.")
@@ -7738,6 +8354,11 @@ def run_simple_menu(
                 _simple_background_menu(
                     cli, default_cfg, default_backend, default_serial, default_rish, default_mock
                 )
+            elif low in ("r", "ram"):
+                _simple_ram_cleaner_action(
+                    cli, default_cfg, default_backend, default_serial, default_rish, default_mock
+                )
+                cfg_cache.clear()
             elif low in ("a", "all", "full", "menu"):
                 run_termux_menu(
                     argparse.Namespace(

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import importlib.resources
+import inspect
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,76 @@ _ROBLOX_SCHEMELESS_URL_RE = re.compile(
     r"^(?:www\.|web\.|m\.)?(?:roblox\.com|ro\.blox\.com)/",
     re.IGNORECASE,
 )
+_SCOPED_ANDROID_DATA_RE = re.compile(
+    r"(?:^|/)android/data/([^/]+)/files(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_scoped_package_from_path(path: str) -> Optional[str]:
+    """Return ``<package>`` if *path* sits under ``Android/data/<package>/files/``."""
+    norm = str(path or "").replace("\\", "/")
+    match = _SCOPED_ANDROID_DATA_RE.search(norm)
+    if not match:
+        return None
+    pkg = match.group(1).strip()
+    return pkg or None
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == kwarg_name or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
+def _call_backend_write_bridge(
+    backend: PrivilegeBackend,
+    write_fn: Any,
+    dest_str: str,
+    rendered: str,
+) -> tuple[bool, Optional[str]]:
+    """Write a Luau Autoexecute script via backend with world-readable permissions & stderr capture."""
+    passed_world_readable = _fn_accepts_kwarg(write_fn, "world_readable")
+    if passed_world_readable:
+        ret = write_fn(dest_str, rendered, world_readable=True)
+    else:
+        ret = write_fn(dest_str, rendered)
+
+    err_detail: Optional[str] = None
+    if hasattr(ret, "ok"):
+        ok = bool(ret.ok)
+        if not ok:
+            raw_err = (getattr(ret, "stderr", "") or getattr(ret, "stdout", "") or "").strip()
+            err_detail = raw_err or f"Backend {backend.name}.write_file() exited {getattr(ret, 'returncode', 1)}"
+    else:
+        ok = bool(ret)
+        if not ok:
+            for attr in ("last_write_error", "last_error", "_last_write_error", "_last_stderr"):
+                val = getattr(backend, attr, None)
+                if isinstance(val, str) and val.strip():
+                    err_detail = val.strip()
+                    break
+            if not err_detail:
+                err_detail = f"Backend {backend.name}.write_file() returned False for {dest_str}"
+
+    if (
+        ok
+        and not passed_world_readable
+        and getattr(backend, "name", "") == BackendMode.ROOT.value
+        and not hasattr(backend, "_files")
+    ):
+        run_shell = getattr(backend, "run_shell", None)
+        if callable(run_shell):
+            try:
+                run_shell(f"chmod 644 {shlex.quote(dest_str)} 2>/dev/null || true")
+            except Exception:
+                pass
+    return ok, err_detail
 
 
 def _canonical_dedup_path(path: Optional[str], *, use_realpath: bool) -> Optional[str]:
@@ -304,11 +375,16 @@ def discover_executor_paths(
     ``backend.run_shell`` when targeting Android via Root, Shizuku, ADB, or MockBackend.
     """
     prefer_posix = backend is not None
+    is_termux_basic = (
+        backend is not None
+        and getattr(backend, "name", "") == BackendMode.TERMUX_BASIC.value
+    )
+    is_local_termux_basic = is_termux_basic and not hasattr(backend, "_files")
     if search_roots is not None:
         effective_roots = [str(r) for r in search_roots if str(r).strip()]
     else:
         effective_roots = [DEFAULT_ANDROID_STORAGE_ROOT]
-        if backend is None:
+        if backend is None or is_local_termux_basic:
             termux_shared = Path.home() / "storage" / "shared"
             try:
                 if termux_shared.is_dir():
@@ -318,6 +394,7 @@ def discover_executor_paths(
 
     discovered: list[dict[str, Any]] = []
     seen_entries: set[tuple[str, Optional[str], Optional[str]]] = set()
+    use_rp = backend is None or is_local_termux_basic
 
     for root in effective_roots:
         for exec_name, meta in EXECUTOR_PRESETS.items():
@@ -344,7 +421,6 @@ def discover_executor_paths(
                     break
 
             if ws_found is not None or ae_found is not None:
-                use_rp = backend is None
                 key = (
                     exec_name,
                     _canonical_dedup_path(ws_found, use_realpath=use_rp),
@@ -364,16 +440,26 @@ def discover_executor_paths(
                         }
                     )
 
-    # Also probe Android/data/<pkg>/files/... when package list is known and backend permits it
-    can_probe_scoped = backend is None or getattr(backend, "name", "") != BackendMode.TERMUX_BASIC.value
+    # Also probe Android/data/<pkg>/files/... (including safe os.path.exists on termux_basic
+    # for Android <=10 / relaxed-FUSE cloud phones).
     probe_pkgs = list(packages) if packages is not None else []
-    if not probe_pkgs and backend is not None and can_probe_scoped:
+    if not probe_pkgs and backend is not None:
         try:
             probe_pkgs = _list_packages_safe(backend, DEFAULT_PACKAGE_PREFIXES)
         except Exception:
             probe_pkgs = []
 
-    if can_probe_scoped and probe_pkgs:
+    def _scoped_exists(mapped_path: str) -> bool:
+        if _path_exists(mapped_path, backend):
+            return True
+        if is_local_termux_basic:
+            try:
+                return os.path.exists(mapped_path)
+            except OSError:
+                return False
+        return False
+
+    if probe_pkgs:
         for root in effective_roots:
             for pkg in probe_pkgs:
                 scoped_base_rel = f"Android/data/{pkg}/files"
@@ -382,7 +468,7 @@ def discover_executor_paths(
                     for cand in meta["workspace_candidates"]:
                         rel = f"{scoped_base_rel}/{_relative_from_storage_root(cand)}"
                         mapped = _join_root_and_rel(root, rel, prefer_posix=prefer_posix)
-                        if _path_exists(mapped, backend):
+                        if _scoped_exists(mapped):
                             ws_found = mapped
                             break
 
@@ -390,12 +476,11 @@ def discover_executor_paths(
                     for cand in meta["autoexec_candidates"]:
                         rel = f"{scoped_base_rel}/{_relative_from_storage_root(cand)}"
                         mapped = _join_root_and_rel(root, rel, prefer_posix=prefer_posix)
-                        if _path_exists(mapped, backend):
+                        if _scoped_exists(mapped):
                             ae_found = mapped
                             break
 
                     if ws_found is not None or ae_found is not None:
-                        use_rp = backend is None
                         key = (
                             exec_name,
                             _canonical_dedup_path(ws_found, use_realpath=use_rp),
@@ -754,13 +839,21 @@ def render_customized_bridge_luau(
     account_id: str = "",
     package_hint: str = "",
     black_screen: bool = False,
+    low_gfx: bool = False,
     custom_script_url: str = "",
+    prompt_reconnect_click: bool = False,
 ) -> str:
     """Safely patch only the ``CONFIG`` table inside ``potato_bridge.luau``."""
     if isinstance(fps_cap, bool) or not isinstance(fps_cap, int) or fps_cap < 0:
         raise ValueError(f"fps_cap must be a non-negative integer, got {fps_cap!r}")
     if not isinstance(black_screen, bool):
         raise ValueError(f"black_screen must be a bool, got {black_screen!r}")
+    if not isinstance(low_gfx, bool):
+        raise ValueError(f"low_gfx must be a bool, got {low_gfx!r}")
+    if not isinstance(prompt_reconnect_click, bool):
+        raise ValueError(
+            f"prompt_reconnect_click must be a bool, got {prompt_reconnect_click!r}"
+        )
     if not isinstance(http_endpoint, str):
         raise ValueError(
             f"http_endpoint must be a string, got {type(http_endpoint).__name__}"
@@ -787,6 +880,8 @@ def render_customized_bridge_luau(
         "AUTH_TOKEN": _lua_string_literal(auth_token),
         "FPS_CAP": str(int(fps_cap)),
         "BLACK_SCREEN": "true" if black_screen else "false",
+        "LOW_GFX_CLEANER": "true" if low_gfx else "false",
+        "ENABLE_PROMPT_RECONNECT_CLICK": "true" if prompt_reconnect_click else "false",
         "CUSTOM_SCRIPT_URL": _lua_string_literal(custom_script_url.strip()),
         "ACCOUNT_ID": _lua_string_literal(account_id),
         "PACKAGE_HINT": _lua_string_literal(package_hint),
@@ -800,6 +895,10 @@ def render_customized_bridge_luau(
         )
         body, count = pattern.subn(lambda m, val=lua_val: f"{m.group(1)}{val}{m.group(2)}", body, count=1)
         if count != 1:
+            if key == "LOW_GFX_CLEANER" and not low_gfx:
+                continue
+            if key == "ENABLE_PROMPT_RECONNECT_CLICK" and not prompt_reconnect_click:
+                continue
             raise ValueError(f"Failed to patch CONFIG.{key} cleanly in {src_label}")
 
     patched = (
@@ -820,16 +919,53 @@ def deploy_lua_bridge(
     also_write_lua_ext: bool = True,
     dry_run: bool = False,
     black_screen: bool = False,
+    low_gfx: bool = False,
     custom_script_url: str = "",
+    prompt_reconnect_click: bool = False,
+    package_accounts: Optional[Mapping[str, str]] = None,
     **bridge_opts: Any,
 ) -> list[dict[str, Any]]:
-    """Render and deploy ``potato_bridge.luau`` (and optionally ``.lua``) into Autoexecute dirs."""
-    rendered = render_customized_bridge_luau(
-        source_luau_path,
-        black_screen=black_screen,
-        custom_script_url=custom_script_url,
-        **bridge_opts,
-    )
+    """Render and deploy ``potato_bridge.luau`` (and optionally ``.lua``) into Autoexecute dirs.
+
+    When deploying into Android scoped-storage directories (``Android/data/<pkg>/files/...``)
+    and explicit ``package_hint`` / ``account_id`` were not supplied, per-package identity hints
+    are injected automatically (using *package_accounts* mapping ``package_name -> account_id``).
+    """
+    base_opts = dict(bridge_opts)
+    explicit_acc_id = str(base_opts.pop("account_id", "") or "")
+    explicit_pkg_hint = str(base_opts.pop("package_hint", "") or "")
+    pkg_acc_lookup: dict[str, str] = {}
+    if package_accounts:
+        for raw_pkg, raw_aid in package_accounts.items():
+            spkg = str(raw_pkg or "").strip()
+            said = str(raw_aid or "").strip()
+            if spkg and said:
+                pkg_acc_lookup[spkg] = said
+                pkg_acc_lookup.setdefault(spkg.lower(), said)
+
+    rendered_cache: dict[tuple[str, str], str] = {}
+
+    def _get_rendered(acc_id_val: str, pkg_hint_val: str) -> str:
+        cache_key = (acc_id_val, pkg_hint_val)
+        cached = rendered_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        text = render_customized_bridge_luau(
+            source_luau_path,
+            black_screen=black_screen,
+            low_gfx=low_gfx,
+            custom_script_url=custom_script_url,
+            prompt_reconnect_click=prompt_reconnect_click,
+            account_id=acc_id_val,
+            package_hint=pkg_hint_val,
+            **base_opts,
+        )
+        rendered_cache[cache_key] = text
+        return text
+
+    # Validate template & base options eagerly even if target_dirs is empty
+    _get_rendered(explicit_acc_id, explicit_pkg_hint)
+
     filenames = ["potato_bridge.luau"]
     if also_write_lua_ext:
         filenames.append("potato_bridge.lua")
@@ -844,6 +980,14 @@ def deploy_lua_bridge(
     prefer_posix = backend is not None
 
     for target_dir in seen_dirs:
+        scoped_pkg = _extract_scoped_package_from_path(target_dir)
+        eff_pkg_hint = explicit_pkg_hint or (scoped_pkg or "")
+        eff_acc_id = explicit_acc_id
+        if not eff_acc_id and scoped_pkg:
+            eff_acc_id = pkg_acc_lookup.get(scoped_pkg) or pkg_acc_lookup.get(scoped_pkg.lower(), "")
+        rendered = _get_rendered(eff_acc_id, eff_pkg_hint)
+        byte_len = len(rendered.encode("utf-8"))
+
         for fname in filenames:
             dest_str = _join_root_and_rel(target_dir, fname, prefer_posix=prefer_posix)
             if dry_run:
@@ -856,7 +1000,7 @@ def deploy_lua_bridge(
                         "written": False,
                         "dry_run": True,
                         "mode": "backend" if backend is not None else "local",
-                        "bytes": len(rendered.encode("utf-8")),
+                        "bytes": byte_len,
                     }
                 )
                 continue
@@ -873,14 +1017,15 @@ def deploy_lua_bridge(
                             "written": False,
                             "dry_run": False,
                             "mode": "backend",
-                            "bytes": len(rendered.encode("utf-8")),
+                            "bytes": byte_len,
                             "error": f"Backend {backend.name} does not implement write_file()",
                         }
                     )
                     continue
-                byte_len = len(rendered.encode("utf-8"))
                 try:
-                    ok = bool(write_fn(dest_str, rendered))
+                    ok, err_detail = _call_backend_write_bridge(
+                        backend, write_fn, dest_str, rendered
+                    )
                     entry_res: dict[str, Any] = {
                         "target_dir": target_dir,
                         "path": dest_str,
@@ -891,6 +1036,8 @@ def deploy_lua_bridge(
                         "mode": "backend",
                         "bytes": byte_len,
                     }
+                    if not ok and err_detail:
+                        entry_res["error"] = err_detail
                 except Exception as exc:
                     entry_res = {
                         "target_dir": target_dir,
@@ -906,7 +1053,6 @@ def deploy_lua_bridge(
                 results.append(entry_res)
             else:
                 dest_path = Path(dest_str)
-                byte_len = len(rendered.encode("utf-8"))
                 try:
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
                     dest_path.write_text(rendered, encoding="utf-8", newline="\n")

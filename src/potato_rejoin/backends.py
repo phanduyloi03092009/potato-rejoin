@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
+import logging
 import os
 from pathlib import Path
 import platform
@@ -27,6 +28,8 @@ from .parsers import (
     parse_pm_packages,
     parse_query_activities_packages,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class BackendUnavailableError(RuntimeError):
@@ -411,9 +414,44 @@ _SU_SYNTAX_ERR_MARKERS: tuple[str, ...] = (
     "bad uid",
     "usage:",
 )
+_AM_BAL_DENIAL_MARKERS: tuple[str, ...] = (
+    "background activity start",
+    "aborting background activity",
+    "bal_blocked",
+    "not allowed to start activity from background",
+)
+_AM_BAL_HINT = (
+    'Hint: Android 10+ blocked background activity launch — grant Termux '
+    '"Display over other apps" (SYSTEM_ALERT_WINDOW) in Android Settings '
+    "(or use Root, Shizuku, or ADB)."
+)
+_AM_TASK_BROUGHT_TO_FRONT_MARKER = (
+    "warning: activity not started, its current task has been brought to the front"
+)
+_AM_TASK_BROUGHT_TO_FRONT_NOTE = (
+    "Note: existing task brought to front without reload "
+    "(use --activity-clear-task or force-stop if stuck)."
+)
+_AM_CLEAR_TASK_FLAGS: frozenset[str] = frozenset(
+    ("--activity-new-task", "--activity-clear-task")
+)
+_AM_VALUE_OPTIONS: frozenset[str] = frozenset(
+    ("-a", "-d", "-t", "-c", "-n", "-p", "-f", "--user", "--display", "--windowingMode")
+)
+_AM_UNKNOWN_OPTION_MARKERS: tuple[str, ...] = (
+    "unknown option",
+    "error: unknown flag",
+    "unknown flag",
+    "unrecognized option",
+    "invalid option",
+    "illegal option",
+)
 _AM_ERROR_MARKERS: tuple[str, ...] = (
     "error: activity not started",
     "error type ",
+    "error: unknown option",
+    "error: unknown flag",
+    "unknown option:",
     "activitynotfoundexception",
     "securityexception",
     "permission denial",
@@ -421,7 +459,43 @@ _AM_ERROR_MARKERS: tuple[str, ...] = (
     "can't find service: activity",
     "unable to resolve intent",
     "exception occurred while executing",
+    *_AM_BAL_DENIAL_MARKERS,
 )
+
+
+def _has_bal_denial_text(text_low: str) -> bool:
+    return any(marker in text_low for marker in _AM_BAL_DENIAL_MARKERS)
+
+
+def _strip_clear_task_flags(tokens: Sequence[str]) -> tuple[list[str], bool]:
+    """Remove `--activity-new-task` / `--activity-clear-task` flags from an `am`/`cmd` argv."""
+    out: list[str] = []
+    changed = False
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            out.append(tok)
+            skip_next = False
+            continue
+        if tok in _AM_CLEAR_TASK_FLAGS:
+            changed = True
+            continue
+        out.append(tok)
+        if tok in _AM_VALUE_OPTIONS:
+            skip_next = True
+    return out, changed
+
+
+def _is_unknown_clear_task_option(res: CommandResult) -> bool:
+    """Return True when `am`/`cmd` failed because it does not support task-restart flags."""
+    if res.timed_out:
+        return False
+    combined_low = f"{res.stdout}\n{res.stderr}".lower()
+    if not any(marker in combined_low for marker in _AM_UNKNOWN_OPTION_MARKERS):
+        return False
+    if "--windowingmode" in combined_low and "activity-" not in combined_low:
+        return False
+    return True
 
 
 def _is_inside_termux_prefix(path: str) -> bool:
@@ -440,9 +514,10 @@ def _sanitized_system_env(
     binary_path: str,
     *,
     ensure_android_vars: bool = False,
+    force: bool = False,
 ) -> Optional[dict[str, str]]:
-    """Strip Termux `LD_PRELOAD`/`LD_LIBRARY_PATH` when invoking non-`$PREFIX` Android binaries."""
-    if _is_inside_termux_prefix(binary_path):
+    """Strip Termux `LD_PRELOAD`/`LD_LIBRARY_PATH` when invoking Android system binaries."""
+    if not force and _is_inside_termux_prefix(binary_path):
         return None
     has_ld = "LD_PRELOAD" in os.environ or "LD_LIBRARY_PATH" in os.environ
     need_android = ensure_android_vars and (
@@ -595,12 +670,14 @@ def _probe_su_candidate(cand: str, *, timeout: float = 2.5) -> tuple[bool, str, 
 
 
 def _normalize_intent_result(res: CommandResult) -> CommandResult:
-    """Turn silent `rc=0` AOSP/termux-am error text into `rc=1` and mirror stdout errors to stderr."""
+    """Turn silent `rc=0` AOSP/termux-am errors & BAL denials into `rc=1`, and note task reuse warnings."""
     if res.timed_out:
         return res
     stdout = res.stdout or ""
     stderr = res.stderr or ""
     combined_low = f"{stdout}\n{stderr}".lower()
+    is_bal = _has_bal_denial_text(combined_low)
+
     if res.returncode == 0 and any(marker in combined_low for marker in _AM_ERROR_MARKERS):
         err_text = stderr.strip()
         if not err_text:
@@ -610,14 +687,43 @@ def _normalize_intent_result(res: CommandResult) -> CommandResult:
                 if any(marker in ln.lower() for marker in _AM_ERROR_MARKERS)
             ]
             err_text = "\n".join(matched_lines) if matched_lines else stdout.strip()
+        if is_bal and "SYSTEM_ALERT_WINDOW" not in err_text:
+            err_text = f"{err_text} ({_AM_BAL_HINT})" if err_text else _AM_BAL_HINT
         return CommandResult(returncode=1, stdout=stdout, stderr=err_text, timed_out=False)
-    if res.returncode != 0 and not stderr.strip() and stdout.strip():
-        return CommandResult(
-            returncode=res.returncode,
-            stdout=stdout,
-            stderr=stdout.strip(),
-            timed_out=False,
+
+    if res.returncode != 0:
+        if is_bal:
+            err_text = stderr.strip() or stdout.strip()
+            if "SYSTEM_ALERT_WINDOW" not in err_text:
+                err_text = f"{err_text} ({_AM_BAL_HINT})" if err_text else _AM_BAL_HINT
+                return CommandResult(
+                    returncode=res.returncode,
+                    stdout=stdout,
+                    stderr=err_text,
+                    timed_out=False,
+                )
+        if not stderr.strip() and stdout.strip():
+            return CommandResult(
+                returncode=res.returncode,
+                stdout=stdout,
+                stderr=stdout.strip(),
+                timed_out=False,
+            )
+        return res
+
+    if _AM_TASK_BROUGHT_TO_FRONT_MARKER in combined_low:
+        LOGGER.warning(
+            "am start did not create a fresh activity; existing task was brought to the front "
+            "(stuck disconnect modal may remain without --activity-clear-task or force-stop)."
         )
+        if _AM_TASK_BROUGHT_TO_FRONT_NOTE not in stdout:
+            sep = "" if (not stdout or stdout.endswith("\n")) else "\n"
+            return CommandResult(
+                returncode=0,
+                stdout=f"{stdout}{sep}{_AM_TASK_BROUGHT_TO_FRONT_NOTE}\n",
+                stderr=stderr,
+                timed_out=False,
+            )
     return res
 
 
@@ -722,8 +828,18 @@ class PrivilegeBackend(ABC):
         safe_path = _validate_path_arg(path)
         return self.run_shell(f"test -e {shlex.quote(safe_path)}").ok
 
-    def write_file(self, path: str, content: str) -> bool:
-        """Write UTF-8 *content* to *path* in the backend's context, creating parent dirs."""
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        world_readable: bool = False,
+    ) -> bool:
+        """Write UTF-8 *content* to *path* in the backend's context, creating parent dirs.
+
+        By default files are created with `umask 077` (`0600`). Pass `world_readable=True`
+        to apply best-effort `chmod 0644` (tolerating FUSE/sdcardfs) for shared scripts such
+        as Lua Autoexecute files accessed by Android app UIDs (`u0_aXXX`).
+        """
         safe_path = _validate_path_arg(path)
         if not isinstance(content, str):
             raise TypeError("content must be a string")
@@ -735,12 +851,27 @@ class PrivilegeBackend(ABC):
                 return False
 
         raw_bytes = content.encode("utf-8")
-        return self._write_bytes_shell(safe_path, raw_bytes).ok
+        return self._write_bytes_shell(
+            safe_path,
+            raw_bytes,
+            world_readable=world_readable,
+        ).ok
 
-    def _write_bytes_shell(self, remote_path: str, raw_bytes: bytes) -> CommandResult:
+    def _write_bytes_shell(
+        self,
+        remote_path: str,
+        raw_bytes: bytes,
+        *,
+        world_readable: bool = False,
+    ) -> CommandResult:
         safe_remote = _validate_file_target_path(remote_path)
         q_remote = shlex.quote(safe_remote)
         if not raw_bytes:
+            if world_readable:
+                return self.run_shell(
+                    f"umask 077; if : > {q_remote}; then chmod 0644 {q_remote} 2>/dev/null || true; "
+                    f"else exit $?; fi"
+                )
             return self.run_shell(f"umask 077; : > {q_remote}")
 
         encoded = base64.b64encode(raw_bytes).decode("ascii")
@@ -750,10 +881,11 @@ class PrivilegeBackend(ABC):
         q_dec = shlex.quote(dec_tmp)
 
         if len(encoded) <= 16384:
+            then_body = f"chmod 0644 {q_remote} 2>/dev/null || true" if world_readable else ":"
             res = self.run_shell(
                 f"umask 077; if printf '%s' {shlex.quote(encoded)} | base64 -d > {q_dec} "
                 f'&& [ "$(wc -c < {q_dec} | tr -d \' \\t\\r\\n\')" = "{expected_len}" ] '
-                f"&& mv -f {q_dec} {q_remote}; then :; "
+                f"&& mv -f {q_dec} {q_remote}; then {then_body}; "
                 f'else rc=$?; [ "$rc" = 0 ] && rc=1; rm -f {q_dec}; exit $rc; fi',
                 timeout=20.0,
             )
@@ -774,10 +906,11 @@ class PrivilegeBackend(ABC):
                 self.run_shell(f"rm -f {q_b64}")
                 return app_res
 
+        chmod_tail = f"; chmod 0644 {q_remote} 2>/dev/null || true" if world_readable else ""
         dec_res = self.run_shell(
             f"umask 077; if base64 -d {q_b64} > {q_dec} "
             f'&& [ "$(wc -c < {q_dec} | tr -d \' \\t\\r\\n\')" = "{expected_len}" ] '
-            f"&& mv -f {q_dec} {q_remote}; then rm -f {q_b64}; "
+            f"&& mv -f {q_dec} {q_remote}; then rm -f {q_b64}{chmod_tail}; "
             f'else rc=$?; [ "$rc" = 0 ] && rc=1; rm -f {q_b64} {q_dec}; exit $rc; fi',
             timeout=20.0,
         )
@@ -902,10 +1035,35 @@ class PrivilegeBackend(ABC):
     def start_intent(self, args: Union[Sequence[str], str]) -> CommandResult:
         """Launch an Android Activity/Intent (`am start ...` or `monkey ...`)."""
         if isinstance(args, str):
-            return _normalize_intent_result(self.run_shell(args))
+            res = _normalize_intent_result(self.run_shell(args))
+            if (
+                not res.ok
+                and _is_unknown_clear_task_option(res)
+                and not any(op in args for op in ("&&", "||", ";", "|", "\n"))
+            ):
+                try:
+                    parsed = shlex.split(args)
+                except ValueError:
+                    return res
+                stripped, changed = _strip_clear_task_flags(parsed)
+                if changed:
+                    LOGGER.warning(
+                        "`am` rejected --activity-new-task/--activity-clear-task; retrying without task-restart flags."
+                    )
+                    return _normalize_intent_result(self.run_shell(shlex.join(stripped)))
+            return res
         if not args:
             raise ValueError("start_intent args must not be empty")
-        return _normalize_intent_result(self.run_shell(shlex.join(args)))
+        tokens = list(args)
+        res = _normalize_intent_result(self.run_shell(shlex.join(tokens)))
+        if not res.ok and _is_unknown_clear_task_option(res):
+            stripped, changed = _strip_clear_task_flags(tokens)
+            if changed:
+                LOGGER.warning(
+                    "`am` rejected --activity-new-task/--activity-clear-task; retrying without task-restart flags."
+                )
+                return _normalize_intent_result(self.run_shell(shlex.join(stripped)))
+        return res
 
     def get_resumed_activity(self) -> str:
         """Fetch raw `dumpsys activity activities` output for resumed-activity parsing."""
@@ -1433,6 +1591,28 @@ class RootBackend(PrivilegeBackend):
                 return None
         return super().read_file(safe_path)
 
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        world_readable: bool = False,
+    ) -> bool:
+        """Write UTF-8 *content* to *path* as UID 0 (`0600` default; best-effort `0644` if `world_readable`)."""
+        safe_path = _validate_path_arg(path)
+        if not isinstance(content, str):
+            raise TypeError("content must be a string")
+        if _is_effective_root():
+            res = self.write_bytes_stdin(safe_path, content.encode("utf-8"))
+            if not res.ok:
+                return False
+            if world_readable:
+                try:
+                    os.chmod(safe_path, 0o644)
+                except OSError:
+                    pass
+            return True
+        return super().write_file(safe_path, content, world_readable=world_readable)
+
     def write_bytes_stdin(
         self,
         remote_path: str,
@@ -1566,7 +1746,9 @@ class ShizukuBackend(PrivilegeBackend):
         return False
 
     def run_shell(self, cmd: str, timeout: float = 10.0) -> CommandResult:
-        return _exec_argv([self._rish_path, "-c", cmd], timeout=timeout)
+        # `rish` execs `/system/bin/app_process` even when installed under `$PREFIX/bin/rish`.
+        clean_env = _sanitized_system_env(self._rish_path, force=True)
+        return _call_exec_argv([self._rish_path, "-c", cmd], timeout=timeout, env=clean_env)
 
     def get_resumed_activity(self) -> str:
         return self._get_resumed_activity_filtered()
@@ -1593,9 +1775,11 @@ class ShizukuBackend(PrivilegeBackend):
         )
 
     def capture_screencap_png(self) -> Optional[bytes]:
-        rc, stdout, _stderr, timed_out = _exec_argv_bytes(
+        clean_env = _sanitized_system_env(self._rish_path, force=True)
+        rc, stdout, _stderr, timed_out = _call_exec_argv_bytes(
             [self._rish_path, "-c", "screencap -p"],
             timeout=15.0,
+            env=clean_env,
         )
         if not timed_out and rc == 0 and stdout.startswith(_PNG_SIGNATURE):
             return stdout
@@ -1746,7 +1930,12 @@ class TermuxNonRootBackend(PrivilegeBackend):
         except OSError:
             return False
 
-    def write_file(self, path: str, content: str) -> bool:
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        world_readable: bool = False,
+    ) -> bool:
         safe_path = _validate_path_arg(path)
         if not isinstance(content, str):
             raise TypeError("content must be a string")
@@ -1754,6 +1943,11 @@ class TermuxNonRootBackend(PrivilegeBackend):
             target = Path(safe_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+            if world_readable:
+                try:
+                    os.chmod(target, 0o644)
+                except OSError:
+                    pass
             return True
         except OSError:
             return False
@@ -1817,7 +2011,16 @@ class TermuxNonRootBackend(PrivilegeBackend):
             )
 
         if tokens[0] != "am":
-            return _normalize_intent_result(_exec_argv(tokens, timeout=10.0))
+            direct_res = _normalize_intent_result(_call_exec_argv(tokens, timeout=10.0))
+            if not direct_res.ok and _is_unknown_clear_task_option(direct_res):
+                stripped, changed = _strip_clear_task_flags(tokens)
+                if changed:
+                    LOGGER.warning(
+                        "%s rejected --activity-new-task/--activity-clear-task; retrying without task-restart flags.",
+                        tokens[0],
+                    )
+                    return _normalize_intent_result(_call_exec_argv(stripped, timeout=10.0))
+            return direct_res
 
         rest = tokens[1:]
         has_target = any(tok in ("-p", "-n") for tok in rest)
@@ -1860,18 +2063,32 @@ class TermuxNonRootBackend(PrivilegeBackend):
             [self._termux_am_path, *rest],
             retry_socket=True,
         )
+        # Direct `/system/bin/am start` and `/system/bin/cmd activity start-activity`
+        # default to UserHandle.USER_CURRENT (-2), which fails with
+        # `SecurityException: INTERACT_ACROSS_USERS_FULL` under unprivileged Termux UIDs
+        # unless `--user <current_android_user>` is explicitly supplied.
+        sys_rest = list(rest)
+        if sys_rest and sys_rest[0] == "start" and "--user" not in sys_rest:
+            android_user = str(getattr(os, "getuid", lambda: 0)() // 100000)
+            sys_rest = ["start", "--user", android_user, *sys_rest[1:]]
         # 2. `$PREFIX/bin/am` if distinct from `termux-am` (e.g. Java `app_process` termux-am pkg)
         which_am = shutil.which("am")
         if which_am:
-            _add_attempt(which_am, which_am, [which_am, *rest], ensure_android=not _is_inside_termux_prefix(which_am))
+            is_sys_am = not _is_inside_termux_prefix(which_am)
+            _add_attempt(
+                which_am,
+                which_am,
+                [which_am, *(sys_rest if is_sys_am else rest)],
+                ensure_android=is_sys_am,
+            )
         # 3. `/system/bin/am` with clean Android env (`LD_PRELOAD`/`LD_LIBRARY_PATH` stripped)
-        _add_attempt("/system/bin/am", "/system/bin/am", ["/system/bin/am", *rest], ensure_android=True)
+        _add_attempt("/system/bin/am", "/system/bin/am", ["/system/bin/am", *sys_rest], ensure_android=True)
         # 4. `/system/bin/cmd activity start-activity` when subcommand is `start`
-        if rest and rest[0] == "start":
+        if sys_rest and sys_rest[0] == "start":
             _add_attempt(
                 "/system/bin/cmd",
                 "/system/bin/cmd",
-                ["/system/bin/cmd", "activity", "start-activity", *rest[1:]],
+                ["/system/bin/cmd", "activity", "start-activity", *sys_rest[1:]],
                 ensure_android=True,
             )
         # 5. `termux-open-url` / `termux-open` ONLY when no `-p`/`-n` target (preserves clone isolation)
@@ -1883,6 +2100,7 @@ class TermuxNonRootBackend(PrivilegeBackend):
 
         primary_res: Optional[CommandResult] = None
         primary_socket_err = False
+        saw_bal_err = False
         failure_parts: list[str] = []
 
         for idx, (label, argv, clean_env, retry_socket) in enumerate(attempts):
@@ -1901,10 +2119,37 @@ class TermuxNonRootBackend(PrivilegeBackend):
                         return retry_res
                     res = retry_res
 
+            if not res.ok and _is_unknown_clear_task_option(res):
+                stripped_argv, changed = _strip_clear_task_flags(argv)
+                if changed:
+                    LOGGER.warning(
+                        "%s rejected --activity-new-task/--activity-clear-task; retrying without task-restart flags.",
+                        label,
+                    )
+                    retry_plain = _normalize_intent_result(
+                        _call_exec_argv(stripped_argv, timeout=10.0, env=clean_env)
+                    )
+                    if retry_plain.ok:
+                        return retry_plain
+                    if retry_socket and not retry_plain.timed_out:
+                        if "could not connect to socket" in f"{retry_plain.stderr}\n{retry_plain.stdout}".lower():
+                            primary_socket_err = True
+                            time.sleep(0.25)
+                            retry_plain_sock = _normalize_intent_result(
+                                _call_exec_argv(stripped_argv, timeout=10.0, env=clean_env)
+                            )
+                            if retry_plain_sock.ok:
+                                return retry_plain_sock
+                            retry_plain = retry_plain_sock
+                    res = retry_plain
+
+            res_low = f"{res.stderr}\n{res.stdout}".lower()
+            if _has_bal_denial_text(res_low):
+                saw_bal_err = True
             detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip().splitlines()[0]
             if idx == 0:
                 primary_res = res
-                if "could not connect to socket" in f"{res.stderr}\n{res.stdout}".lower():
+                if "could not connect to socket" in res_low:
                     primary_socket_err = True
                 failure_parts.append(f"{label}: {detail}")
             elif res.returncode != 127:
@@ -1920,6 +2165,8 @@ class TermuxNonRootBackend(PrivilegeBackend):
                 " (Hint: keep F-Droid/GitHub Termux awake with wake-lock, "
                 "or enable Root/Shizuku/ADB `127.0.0.1:5555`.)"
             )
+        if saw_bal_err and "SYSTEM_ALERT_WINDOW" not in combined_err:
+            combined_err += f" ({_AM_BAL_HINT})"
         return CommandResult(
             returncode=primary_res.returncode if primary_res.returncode != 0 else 1,
             stdout=primary_res.stdout,
@@ -2194,7 +2441,13 @@ class MockBackend(PrivilegeBackend):
                 return self._files[path]
             return None
 
-    def write_file(self, path: str, content: str) -> bool:
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        world_readable: bool = False,
+    ) -> bool:
+        del world_readable
         norm = self._normalize_mock_path(path)
         if not isinstance(content, str):
             raise TypeError("content must be a string")
@@ -2724,7 +2977,8 @@ def _detect_environment_details(
                     notes.append("`su` binary exists but root access was denied or inactive.")
 
         if has_rish and resolved_rish and not (short_circuit and root_available):
-            rish_res = _exec_argv([resolved_rish, "-c", "id"], timeout=2.5)
+            rish_env = _sanitized_system_env(resolved_rish, force=True)
+            rish_res = _call_exec_argv([resolved_rish, "-c", "id"], timeout=2.5, env=rish_env)
             shizuku_available = rish_res.ok and (
                 "uid=2000" in rish_res.stdout or bool(_UID0_RE.search(rish_res.stdout))
             )
@@ -2799,6 +3053,12 @@ def _detect_environment_details(
         recommended_mode = BackendMode.ADB.value
     elif is_termux and has_termux_am:
         recommended_mode = BackendMode.TERMUX_BASIC.value
+        if is_android:
+            notes.append(
+                'Running in `termux_basic` mode: grant Termux "Display over other apps" '
+                "(SYSTEM_ALERT_WINDOW) in Android Settings so Android 10+ allows background "
+                "auto-rejoin after launch #1 (or enable Root, Shizuku, or ADB)."
+            )
     else:
         recommended_mode = BackendMode.MOCK.value
         notes.append(
