@@ -1834,5 +1834,229 @@ class TestRound2AuditRegressions(unittest.TestCase):
             self.assertEqual(decoded, ascii_lowered)
 
 
+class TestVip1RootKillLoopAndLandscapeShouko(unittest.TestCase):
+    """Regressions from live VIP-1 backend=root screenshot (#260/#261)."""
+
+    def test_post_launch_missing_heartbeat_defers_for_alive_and_high_cpu_clones(self) -> None:
+        from potato_rejoin.heartbeat import HeartbeatEvaluation
+        from potato_rejoin.models import HeartbeatPayload
+
+        for req_hb, cpu_pct, age_deferred, age_fires in (
+            (False, 12.0, 60.0, 110.0),   # grace=45 + timeout=60 = 105s
+            (True, 172.5, 80.0, 140.0),   # high-CPU loading extends to max(135, 105)=135s
+            (True, 10.0, None, 50.0),     # idle CPU with explicit require_heartbeat fires post-grace
+        ):
+            backend = MockBackend(installed_packages=["zam.deltc"])
+            cfg = PotatoConfig(
+                accounts=[
+                    AccountProfile(
+                        id="c2",
+                        name="c2",
+                        package_name="zam.deltc",
+                        place_id=1537690962,
+                        user_id=2002,
+                        heartbeat_timeout_sec=60.0,
+                        require_heartbeat=req_hb,
+                    )
+                ],
+                startup_grace_sec=45.0,
+            )
+            eng = WatchdogEngine(cfg, backend=backend)
+            tr = eng._trackers["c2"]
+            tr.last_launch_ts = 100.0
+            tr.last_launch_wall_ts = 1000.0
+            tr.runtime_user_id = 2002
+            pre_payload = HeartbeatPayload(
+                account_id="c2",
+                package_name="zam.deltc",
+                user_id=2002,
+                timestamp=985.0,
+                source="file",
+                received_at=985.0,
+            )
+            hb_eval = HeartbeatEvaluation(
+                healthy=True,
+                status="fresh",
+                age_sec=60.0,
+                payload=pre_payload,
+            )
+            if age_deferred is not None:
+                ev, _dec, _init = eng._classify_account_incident(
+                    tr,
+                    alive=True,
+                    cpu_percent=cpu_pct,
+                    in_foreground=True,
+                    hb_eval=hb_eval,
+                    lua_events=[],
+                    log_events=[],
+                    enabled_count=5,
+                    mono_now=100.0 + age_deferred,
+                    wall_now=1000.0 + age_deferred,
+                )
+                self.assertIsNone(ev, f"Should defer missing HB for req_hb={req_hb} cpu={cpu_pct} at +{age_deferred}s")
+
+            ev2, _dec2, _init2 = eng._classify_account_incident(
+                tr,
+                alive=True,
+                cpu_percent=cpu_pct,
+                in_foreground=True,
+                hb_eval=hb_eval,
+                lua_events=[],
+                log_events=[],
+                enabled_count=5,
+                mono_now=100.0 + age_fires,
+                wall_now=1000.0 + age_fires,
+            )
+            self.assertIsNotNone(ev2)
+            assert ev2 is not None
+            self.assertEqual(ev2.kind, "heartbeat_stale")
+            self.assertIn("Awaiting post-launch heartbeat", ev2.message)
+
+    def test_root_auto_bind_ignores_dead_and_cooldown_peers(self) -> None:
+        ws = "/storage/emulated/0/Delta/Workspace"
+        backend = MockBackend(installed_packages=["zam.delte", "zam.deltf"])
+        cfg = PotatoConfig(
+            accounts=[
+                AccountProfile(id="c4", name="c4", package_name="zam.delte", place_id=1, executor_workspace=ws),
+                AccountProfile(id="c5", name="c5", package_name="zam.deltf", place_id=1, executor_workspace=ws),
+            ],
+            startup_grace_sec=45.0,
+        )
+        eng = WatchdogEngine(cfg, backend=backend)
+        t4, t5 = eng._trackers["c4"], eng._trackers["c5"]
+        t4.last_launch_ts = 10.0
+        t4.last_launch_wall_ts = 1000.0
+        t4.status.pid = None  # dead / cooldown
+        t4.status.state = "cooldown"
+        t5.last_launch_ts = 20.0
+        t5.last_launch_wall_ts = 1010.0
+        t5.status.pid = 33333  # sole alive unbound peer
+        t5.status.state = "launching"
+
+        from potato_rejoin.models import HeartbeatPayload
+
+        eng.heartbeat_store.record_heartbeat(
+            HeartbeatPayload(
+                account_id="",
+                package_name="",
+                user_id=5005,
+                username="CloneFiveLive",
+                timestamp=1025.0,
+                source="file",
+                received_at=1025.0,
+            )
+        )
+        eng._try_bind_unmatched_heartbeats([t4, t5], wall_now=1026.0)
+        self.assertEqual(t5.runtime_user_id, 5005)
+        self.assertIsNone(t4.runtime_user_id)
+
+    def test_sticky_e285_cleared_and_in_grace_alive_285_suppressed(self) -> None:
+        from potato_rejoin.error_policy import RecoveryAction, RecoveryDecision
+        from potato_rejoin.heartbeat import HeartbeatEvaluation
+        from potato_rejoin.models import DetectionEvent
+        from potato_rejoin.parsers import LogEvent
+
+        backend = MockBackend(installed_packages=["zam.deltb"])
+        cfg = PotatoConfig(
+            accounts=[AccountProfile(id="c1", name="c1", package_name="zam.deltb", place_id=1)],
+            startup_grace_sec=45.0,
+        )
+        eng = WatchdogEngine(cfg, backend=backend)
+        tr = eng._trackers["c1"]
+        tr.last_launch_ts = 100.0
+        tr.last_launch_wall_ts = 1000.0
+        hb_empty = HeartbeatEvaluation(healthy=False, status="missing", age_sec=None, payload=None)
+
+        ev_285 = LogEvent(
+            kind="flog_disconnect",
+            package_name="zam.deltb",
+            pid=111,
+            error_code=285,
+            detail="Sending disconnect with reason: 285",
+            raw_line="Sending disconnect with reason: 285",
+        )
+        ev_none, _d, _i = eng._classify_account_incident(
+            tr,
+            alive=True,
+            cpu_percent=50.0,
+            in_foreground=True,
+            hb_eval=hb_empty,
+            lua_events=[],
+            log_events=[ev_285],
+            enabled_count=1,
+            mono_now=110.0,
+            wall_now=1010.0,
+        )
+        self.assertIsNone(ev_none)
+
+        # Sticky error_code must clear when subsequent incident has error_code=None.
+        tr.status.last_error_code = 285
+        eng._phase4_handle_decision(
+            tr,
+            DetectionEvent(
+                kind="process_died",
+                account_id="c1",
+                package_name="zam.deltb",
+                error_code=None,
+                message="Process zam.deltb is no longer running",
+                source="proc",
+                timestamp=1060.0,
+            ),
+            RecoveryDecision(
+                action=RecoveryAction.REJOIN_SAME,
+                should_rejoin=True,
+                force_stop=False,
+                cooldown_sec=30.0,
+                reason="test",
+            ),
+            is_initial_launch=False,
+            mono_now=160.0,
+            wall_now=1060.0,
+        )
+        self.assertIsNone(tr.status.last_error_code)
+
+    def test_landscape_shouko_tui_style_and_multiclone_wizard_defaults(self) -> None:
+        from potato_rejoin import setup_wizard as sw_mod
+
+        backend = MockBackend(
+            installed_packages=["zam.deltb", "zam.deltc", "zam.deltd", "zam.delte", "zam.deltf"]
+        )
+        cfg, _summary = sw_mod.auto_setup_config(backend, default_place_id=1537690962)
+        self.assertEqual(cfg.startup_grace_sec, 90.0)
+        self.assertEqual(cfg.launch_stagger_sec, 12.0)
+        self.assertTrue(all(a.heartbeat_timeout_sec == 120.0 for a in cfg.accounts))
+        self.assertTrue(all(a.require_heartbeat is False for a in cfg.accounts))
+
+        snap = {
+            "tool_name": "Potato Rejoin",
+            "backend_mode": "root",
+            "tick_count": 93,
+            "uptime_sec": 489.0,
+            "system_cpu_percent": 56.9,
+            "system_ram_percent": 41.9,
+            "check_method": "hybrid",
+            "summary": {"total_accounts": 1, "healthy": 1, "rejoining": 0, "paused": 0, "halted": 0},
+            "accounts": [
+                {
+                    "account_id": "c1",
+                    "package_name": "zam.deltb",
+                    "username": "RobloxPlayer12345678",
+                    "state": "running",
+                    "total_rejoins": 3,
+                }
+            ],
+            "events": [],
+        }
+        with mock.patch.dict(os.environ, {"POTATO_TUI_WIDTH": "136"}):
+            rendered = cli.render_tui_snapshot(snap, use_ansi=True, tui_style="shouko")
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", rendered)
+            self.assertIn("CPU: 56.9% | RAM: 41.90%", plain)
+            self.assertIn("RobloxPlayer12345678", plain)
+            self.assertIn("rj=3", plain)
+            self.assertNotIn("HB AGE", plain)
+            for line in plain.splitlines():
+                self.assertLessEqual(len(line), 136)
+
+
 if __name__ == "__main__":
     unittest.main()
