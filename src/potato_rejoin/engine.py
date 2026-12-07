@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from .backends import (
+    AdbBackend,
     CommandResult,
     MockBackend,
     PrivilegeBackend,
@@ -75,6 +76,8 @@ from .parsers import (
     LogEvent,
     ProcStatSample,
     compute_cpu_percent,
+    compute_host_cpu_percent,
+    parse_host_cpu_stat,
     parse_logcat_events,
     parse_meminfo_kb,
     parse_proc_stat,
@@ -410,6 +413,10 @@ class WatchdogEngine:
         self._ram_cache_ttl_sec: float = 0.0 if self._is_mock_backend else 4.0
         self._ram_cache_ts: Optional[float] = None
         self._ram_cache_value: Optional[float] = None
+        self._host_cpu_cache_ttl_sec: float = 4.0
+        self._prev_host_cpu_sample: Optional[tuple[int, int]] = None
+        self._last_host_cpu_percent: Optional[float] = None
+        self._last_host_cpu_sample_ts: Optional[float] = None
         self._last_ram_trim_ts: Optional[float] = None
         self._ram_trim_count: int = 0
         self._meminfo_refresh_interval_sec: float = 0.0 if self._is_mock_backend else 15.0
@@ -532,6 +539,54 @@ class WatchdogEngine:
                 self._ram_cache_ts = mono_now
                 self._ram_cache_value = value
         return value
+
+    def _read_system_cpu_percent(self, mono_now: float) -> Optional[float]:
+        """Sample host `/proc/stat` CPU utilization with a 4.0s TTL cache.
+
+        Reads occur outside ``self._lock`` to match ``_get_cached_system_ram_percent``.
+        Returns ``None`` on the initial baseline sample or when `/proc/stat` is
+        unreadable (for example on Android 8+ non-root devices).
+        """
+        with self._lock:
+            if (
+                self._last_host_cpu_sample_ts is not None
+                and 0.0 <= (mono_now - self._last_host_cpu_sample_ts) < self._host_cpu_cache_ttl_sec
+            ):
+                return self._last_host_cpu_percent
+
+        raw: Optional[str] = None
+        backend = self.backend
+        is_remote_or_mock = isinstance(backend, (MockBackend, AdbBackend))
+        if not is_remote_or_mock and os.name == "posix":
+            try:
+                raw = Path("/proc/stat").read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                LOGGER.debug("Direct /proc/stat read failed: %s", exc)
+                raw = None
+        if not raw and backend is not None:
+            try:
+                raw = backend.read_file("/proc/stat")
+            except Exception as exc:
+                LOGGER.debug("backend.read_file('/proc/stat') failed: %s", exc)
+                raw = None
+
+        sample = parse_host_cpu_stat(raw) if raw else None
+        with self._lock:
+            if (
+                self._last_host_cpu_sample_ts is not None
+                and 0.0 <= (mono_now - self._last_host_cpu_sample_ts) < self._host_cpu_cache_ttl_sec
+            ):
+                return self._last_host_cpu_percent
+            self._last_host_cpu_sample_ts = mono_now
+            if sample is None:
+                self._prev_host_cpu_sample = None
+                self._last_host_cpu_percent = None
+                return None
+            prev = self._prev_host_cpu_sample
+            self._prev_host_cpu_sample = sample
+            pct = compute_host_cpu_percent(prev, sample)
+            self._last_host_cpu_percent = pct
+            return pct
 
     @staticmethod
     def _effective_identity(tracker: _AccountTracker) -> tuple[Optional[int], Optional[str]]:
@@ -725,11 +780,27 @@ class WatchdogEngine:
         now_wall = float(self._clock())
         mono_now = float(self._monotonic())
         system_ram_percent = self._get_cached_system_ram_percent(mono_now)
+        system_cpu_percent = self._read_system_cpu_percent(mono_now)
 
         with self._lock:
             accounts_out: list[dict[str, Any]] = []
             for tracker in self._trackers.values():
+                acc = tracker.profile
                 entry = to_serializable(tracker.status)
+                raw_uname = (
+                    acc.username.strip()
+                    if isinstance(acc.username, str) and acc.username.strip()
+                    else (
+                        tracker.runtime_username.strip()
+                        if isinstance(tracker.runtime_username, str)
+                        and tracker.runtime_username.strip()
+                        else None
+                    )
+                )
+                entry["username"] = raw_uname
+                entry["user_id"] = (
+                    acc.user_id if acc.user_id is not None else tracker.runtime_user_id
+                )
                 eff_uid, eff_uname = self._effective_identity(tracker)
                 latest_hb = self.heartbeat_store.get_latest_heartbeat(
                     tracker.profile.id,
@@ -806,6 +877,25 @@ class WatchdogEngine:
                 if self._last_ram_trim_ts is not None
                 else None
             )
+            check_method_str = str(to_serializable(self.config.check_method))
+            has_custom_backup_cookies = any(
+                bool(a.backup_cookies_file.strip())
+                if isinstance(a.backup_cookies_file, str)
+                else bool(a.backup_cookies_file)
+                for a in self.config.accounts
+            )
+            check_ui_time_sec = int(
+                round(
+                    max(
+                        (
+                            float(a.heartbeat_timeout_sec)
+                            for a in self.config.accounts
+                            if a.enabled
+                        ),
+                        default=float(self.config.poll_interval_sec),
+                    )
+                )
+            )
             return {
                 "ok": True,
                 "tool_name": self.config.tool_name,
@@ -813,9 +903,15 @@ class WatchdogEngine:
                 "timestamp": now_wall,
                 "backend_mode": self.backend.name,
                 "tick_count": self._tick_count,
+                "system_cpu_percent": system_cpu_percent,
                 "system_ram_percent": system_ram_percent,
                 "ram_trim_count": self._ram_trim_count,
                 "last_ram_trim_age_sec": last_ram_trim_age_sec,
+                "check_method": check_method_str,
+                "auto_rotate_cookie": bool(self.config.auto_rotate_cookie),
+                "has_custom_backup_cookies": has_custom_backup_cookies,
+                "check_ui_time_sec": check_ui_time_sec,
+                "auto_guard": bool(self.config.auto_guard),
                 "summary": summary,
                 "accounts": accounts_out,
                 "unmatched_heartbeats": unmatched_out,

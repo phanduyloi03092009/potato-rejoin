@@ -247,6 +247,81 @@ def compute_cpu_percent(
     return ((delta_ticks / float(clk_tck)) / dt) * 100.0
 
 
+def parse_host_cpu_stat(raw: str) -> Optional[tuple[int, int]]:
+    """Parse Linux `/proc/stat` aggregate `cpu ` line into ``(total_ticks, idle_ticks)``.
+
+    Requires at least 4 ASCII non-negative integers (`user nice system idle
+    [iowait irq softirq steal ...]`). ``idle_ticks`` includes ``iowait`` when
+    present. Returns ``None`` on empty, malformed, or non-string input.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts[0] != "cpu":
+            continue
+        tokens = parts[1:]
+        if len(tokens) < 4:
+            return None
+        values: list[int] = []
+        for tok in tokens:
+            if not (tok.isascii() and tok.isdigit()):
+                return None
+            values.append(int(tok))
+        total_ticks = sum(values)
+        idle_ticks = values[3] + (values[4] if len(values) >= 5 else 0)
+        return (total_ticks, idle_ticks)
+
+    return None
+
+
+def compute_host_cpu_percent(
+    prev: Optional[tuple[int, int]],
+    curr: Optional[tuple[int, int]],
+) -> Optional[float]:
+    """Compute host CPU utilization percentage between two `/proc/stat` samples.
+
+    Returns a float clamped to ``[0.0, 100.0]`` rounded to 1 decimal place when
+    ``d_total > 0`` and ``d_idle >= 0``, or ``None`` otherwise.
+    """
+    if prev is None or curr is None:
+        return None
+    if (
+        not isinstance(prev, (tuple, list))
+        or not isinstance(curr, (tuple, list))
+        or len(prev) != 2
+        or len(curr) != 2
+    ):
+        return None
+    prev_total, prev_idle = prev
+    curr_total, curr_idle = curr
+    if (
+        isinstance(prev_total, bool)
+        or isinstance(prev_idle, bool)
+        or isinstance(curr_total, bool)
+        or isinstance(curr_idle, bool)
+        or not isinstance(prev_total, int)
+        or not isinstance(prev_idle, int)
+        or not isinstance(curr_total, int)
+        or not isinstance(curr_idle, int)
+    ):
+        return None
+    d_total = curr_total - prev_total
+    d_idle = curr_idle - prev_idle
+    if d_total <= 0 or d_idle < 0:
+        return None
+    pct = (100.0 * (d_total - d_idle)) / float(d_total)
+    if pct < 0.0:
+        pct = 0.0
+    elif pct > 100.0:
+        pct = 100.0
+    return round(pct, 1)
+
+
 def parse_resumed_activity(dumpsys_output: str, package_name: str) -> ResumedActivityInfo:
     """Detect whether `package_name` is a currently resumed/top Android activity."""
     target = package_name.strip()

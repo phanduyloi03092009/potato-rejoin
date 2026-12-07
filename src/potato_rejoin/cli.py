@@ -262,9 +262,248 @@ def _parse_system_ram_percent(snapshot: Mapping[str, Any]) -> Optional[float]:
         val = float(raw)
     except (TypeError, ValueError):
         return None
-    if val != val or val < 0.0:  # reject NaN or negative
+    if val != val or val == float("inf") or val == float("-inf") or val < 0.0:
         return None
     return val
+
+
+def _parse_system_cpu_percent(snapshot: Mapping[str, Any]) -> Optional[float]:
+    raw = snapshot.get("system_cpu_percent")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or val == float("inf") or val == float("-inf"):
+        return None
+    if val < 0.0:
+        return 0.0
+    if val > 100.0:
+        return 100.0
+    return val
+
+
+def _format_shouko_username(
+    username: Any,
+    *,
+    user_id: Any = None,
+    fallback: str = "-",
+) -> str:
+    """Return full unmasked public Roblox username, or ``uid:<id>`` fallback."""
+    if isinstance(username, str):
+        cleaned = " ".join(username.split())
+        if cleaned:
+            upper = cleaned.upper()
+            if "WARNING:-DO-NOT-SHARE" not in upper and ".ROBLOSECURITY" not in upper:
+                return cleaned
+    if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0:
+        return f"uid:{user_id}"
+    return fallback
+
+
+def _normalize_shouko_error_code(error_code: Any) -> Optional[str]:
+    if error_code is None or isinstance(error_code, bool):
+        return None
+    if isinstance(error_code, int):
+        return str(error_code)
+    if isinstance(error_code, float):
+        if error_code != error_code or error_code == float("inf") or error_code == float("-inf"):
+            return None
+        return str(int(error_code)) if error_code.is_integer() else f"{error_code:g}"
+    cleaned = " ".join(str(error_code).split())
+    return cleaned or None
+
+
+def _format_shouko_status_label(
+    state: Any,
+    *,
+    paused: bool = False,
+    halted: bool = False,
+    error_code: Any = None,
+) -> str:
+    """Format an account watchdog state into a crisp Shouko Status Box label."""
+    if hasattr(state, "value") and isinstance(state.value, str):
+        state = state.value
+    raw_state = " ".join(str(state or "").split())
+    norm = raw_state.lower()
+    code_str = _normalize_shouko_error_code(error_code)
+
+    if halted or norm == "halted":
+        if code_str is not None:
+            cand = f"Halt E{code_str}"
+            if len(cand) <= 12:
+                return cand
+        return "Halted"
+    if paused or norm == "paused":
+        return "Paused"
+    if norm == "disabled":
+        return "Disabled"
+    if norm in ("", "starting", "unknown", "init", "initializing"):
+        return "Initializing"
+    if norm == "launching":
+        return "Launching"
+    if norm == "awaiting_hb":
+        return "Awaiting HB"
+    if norm in ("running", "healthy"):
+        return "Running"
+    if norm == "rejoining":
+        return "Rejoining"
+    if norm == "cooldown":
+        return "Cooldown"
+    if norm == "error":
+        return f"Error {code_str}" if code_str is not None else "Error"
+    return raw_state.replace("_", " ").title()
+
+
+def _shouko_status_color(label: str) -> str:
+    low = label.lower()
+    if low in ("initializing", "launching", "awaiting hb"):
+        return "\x1b[36m"  # cyan
+    if low == "running":
+        return "\x1b[32m"  # green
+    if low in ("rejoining", "cooldown"):
+        return "\x1b[33m"  # yellow
+    if low.startswith("error") or low == "halted" or low.startswith("halt "):
+        return "\x1b[31m"  # red
+    if low in ("paused", "disabled"):
+        return "\x1b[2m"   # dim
+    return "\x1b[36m"      # cyan
+
+
+def _format_shouko_check_method(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return "hybrid"
+    if hasattr(raw, "value") and isinstance(raw.value, str):
+        raw = raw.value
+    cleaned = " ".join(str(raw).split()).lower()
+    if not cleaned:
+        return "hybrid"
+    if cleaned in ("heartbeat", "heartbeat_process"):
+        return "executor"
+    if cleaned in ("presence", "presence_process"):
+        return "presence"
+    if cleaned in ("screen", "screen_process"):
+        return "screen"
+    return cleaned
+
+
+def _format_shouko_check_ui_time(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return "-"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return "-"
+    if val != val or val == float("inf") or val == float("-inf") or val < 0.0:
+        return "-"
+    if val.is_integer():
+        return str(int(val))
+    return f"{val:.1f}"
+
+
+def _is_shouko_flag_enabled(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "enable", "enabled")
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and (
+            value != value or value == float("inf") or value == float("-inf")
+        ):
+            return False
+        return value != 0
+    return False
+
+
+def _format_kv_ansi_line(
+    label: str,
+    value: str,
+    *,
+    label_color: str,
+    value_color: str,
+    width: int,
+    reset: str = "\x1b[0m",
+) -> str:
+    full = f"{label}{value}"
+    if len(full) <= width:
+        return f"{label_color}{label}{value_color}{value}{reset}"
+    clipped = _truncate_cell(full, width)
+    if len(clipped) <= len(label):
+        return f"{label_color}{clipped}{reset}"
+    return f"{label_color}{label}{value_color}{clipped[len(label):]}{reset}"
+
+
+def _compute_shouko_box_layout(box_width: int) -> tuple[int, int, int, int]:
+    """Return ``(w_pkg, w_user, w_stat, pad)`` fitting ``box_width`` exactly."""
+    if box_width < 34:
+        pad = 0
+        inner = max(3, box_width - 4)
+        w_pkg = (inner * 10) // 34
+        w_user = (inner * 12) // 34
+        w_stat = (inner * 12) // 34
+        rem = inner - (w_pkg + w_user + w_stat)
+        if rem > 0:
+            w_user += 1
+            rem -= 1
+        if rem > 0:
+            w_stat += 1
+            rem -= 1
+        if rem > 0:
+            w_pkg += rem
+        return (w_pkg, w_user, w_stat, pad)
+
+    pad = 1
+    inner = box_width - 10
+    if box_width <= 44:
+        w_pkg = (inner * 10) // 34
+        w_user = (inner * 12) // 34
+        w_stat = (inner * 12) // 34
+        rem = inner - (w_pkg + w_user + w_stat)
+        if rem > 0:
+            w_user += 1
+            rem -= 1
+        if rem > 0:
+            w_stat += 1
+            rem -= 1
+        if rem > 0:
+            w_pkg += rem
+        return (w_pkg, w_user, w_stat, pad)
+
+    # Above 44 cols, grow Username to 20 first so full Roblox usernames fit untruncated (cols >= 52).
+    w_pkg, w_user, w_stat = 10, 12, 12
+    extra = inner - 34
+
+    add_user = min(extra, 20 - w_user)
+    w_user += add_user
+    extra -= add_user
+
+    add_pkg = min(extra, 26 - w_pkg)
+    w_pkg += add_pkg
+    extra -= add_pkg
+
+    add_stat = min(extra, 16 - w_stat)
+    w_stat += add_stat
+    extra -= add_stat
+
+    if extra > 0:
+        ex_pkg = (extra * 50) // 100
+        ex_user = (extra * 35) // 100
+        ex_stat = (extra * 15) // 100
+        rem = extra - (ex_pkg + ex_user + ex_stat)
+        if rem > 0:
+            ex_pkg += 1
+            rem -= 1
+        if rem > 0:
+            ex_user += 1
+            rem -= 1
+        if rem > 0:
+            ex_stat += rem
+        w_pkg += ex_pkg
+        w_user += ex_user
+        w_stat += ex_stat
+
+    return (w_pkg, w_user, w_stat, pad)
 
 
 def _format_unmatched_error_warning(raw: Any) -> Optional[str]:
@@ -349,15 +588,17 @@ def _render_compact_shouko_tui(
     ram_pct: Optional[float],
     dashboard_url: Optional[str],
     now_str: str,
+    cpu_pct: Optional[float] = None,
 ) -> str:
-    """Render compact portrait-safe Shouko Status Box fitting within ``cols`` columns."""
+    """Render compact Shouko 3-column Status Box fitting strictly within ``cols`` columns."""
+    _ = now_str
     reset = "\x1b[0m"
     bold = "\x1b[1m"
+    green = "\x1b[32m"
     cyan = "\x1b[36m"
     yellow = "\x1b[33m"
     dim = "\x1b[2m"
 
-    tool_name = str(snapshot.get("tool_name") or "Potato Rejoin")
     uptime = _fmt_duration(snapshot.get("uptime_sec"))
     tick_count = snapshot.get("tick_count", 0)
     summary = snapshot.get("summary") or {}
@@ -366,83 +607,134 @@ def _render_compact_shouko_tui(
     unmatched = snapshot.get("unmatched_heartbeats") or []
     unmatched_err_msg = _format_unmatched_error_warning(snapshot.get("unmatched_error_events"))
 
-    box_width = max(24, min(cols, 118))
+    box_width = max(24, min(cols, 90))
+    inner_box = box_width - 2
 
-    hdr_plain = _truncate_cell(f"=== {tool_name} v{__version__} === [{now_str}]", box_width)
+    method_label = _format_shouko_check_method(snapshot.get("check_method"))
+    chg_acc_on = _is_shouko_flag_enabled(snapshot.get("auto_rotate_cookie"))
+    chg_custom_on = _is_shouko_flag_enabled(snapshot.get("has_custom_backup_cookies"))
+    check_ui_str = _format_shouko_check_ui_time(snapshot.get("check_ui_time_sec"))
+    auto_guard_on = _is_shouko_flag_enabled(snapshot.get("auto_guard"))
+
     out: list[str] = [
-        f"{bold}{cyan}{hdr_plain}{reset}",
+        f"{green}{_truncate_cell(f'Check {method_label} method', box_width)}{reset}",
+        _format_kv_ansi_line(
+            "Change accounts: ",
+            "Enable" if chg_acc_on else "Disable",
+            label_color=green,
+            value_color=green if chg_acc_on else yellow,
+            width=box_width,
+            reset=reset,
+        ),
+        _format_kv_ansi_line(
+            "Change accounts custom: ",
+            "Enable" if chg_custom_on else "Disable",
+            label_color=green,
+            value_color=green if chg_custom_on else yellow,
+            width=box_width,
+            reset=reset,
+        ),
+        _format_kv_ansi_line(
+            "Check UI time: ",
+            check_ui_str,
+            label_color=green,
+            value_color=yellow,
+            width=box_width,
+            reset=reset,
+        ),
+        _format_kv_ansi_line(
+            "Auto guard: ",
+            "Enable" if auto_guard_on else "Disable",
+            label_color=green,
+            value_color=green if auto_guard_on else yellow,
+            width=box_width,
+            reset=reset,
+        ),
     ]
 
-    meta_parts: list[str] = []
-    if ram_pct is not None:
-        meta_parts.append(f"RAM: {ram_pct:.2f}%")
-    meta_parts.append(
-        f"ok={summary.get('healthy', 0)}/{summary.get('total_accounts', len(accounts))}"
+    top_border = "+" + "-" * inner_box + "+"
+    cpu_text = f"{cpu_pct:.1f}%" if cpu_pct is not None else "-"
+    ram_text = f"{ram_pct:.2f}%" if ram_pct is not None else "-"
+    telemetry = f"CPU: {cpu_text} | RAM: {ram_text}"
+    if len(telemetry) > inner_box:
+        telemetry = f"CPU:{cpu_text}|RAM:{ram_text}"
+    telemetry_cell = _truncate_cell(telemetry, inner_box).center(inner_box)
+
+    w_pkg, w_user, w_stat, pad = _compute_shouko_box_layout(box_width)
+    sp = " " * pad
+    col_border = (
+        "+"
+        + "-" * (w_pkg + pad * 2)
+        + "+"
+        + "-" * (w_user + pad * 2)
+        + "+"
+        + "-" * (w_stat + pad * 2)
+        + "+"
     )
-    meta_parts.append(f"t={tick_count}")
-    meta_parts.append(f"up={uptime}")
-    while len(meta_parts) > 1 and len(" | ".join(meta_parts)) > box_width:
-        meta_parts.pop()
-    meta_plain = _truncate_cell(" | ".join(meta_parts), box_width)
-    out.append(f"{dim}{meta_plain}{reset}")
+    h_pkg = _truncate_cell("Package" if w_pkg >= 7 else "Pkg", w_pkg).ljust(w_pkg)
+    h_user = _truncate_cell("Username" if w_user >= 8 else "User", w_user).ljust(w_user)
+    h_stat = _truncate_cell("Status" if w_stat >= 6 else "Stat", w_stat).ljust(w_stat)
+
+    out.append(top_border)
+    out.append(f"|{telemetry_cell}|")
+    out.append(col_border)
+    out.append(f"|{sp}{bold}{h_pkg}{reset}{sp}|{sp}{bold}{h_user}{reset}{sp}|{sp}{bold}{h_stat}{reset}{sp}|")
+    out.append(col_border)
+
+    if not accounts:
+        empty_cell = _truncate_cell("(no accounts)", inner_box).center(inner_box)
+        out.append(f"|{dim}{empty_cell}{reset}|")
+        out.append(top_border)
+    else:
+        for acc in accounts:
+            pkg_raw = " ".join(str(acc.get("package_name") or acc.get("account_id") or "-").split()) or "-"
+            user_raw = _format_shouko_username(acc.get("username"), user_id=acc.get("user_id"))
+            stat_raw = _format_shouko_status_label(
+                acc.get("state"),
+                paused=bool(acc.get("paused")),
+                halted=bool(acc.get("halted")),
+                error_code=acc.get("last_error_code"),
+            )
+            stat_color = _shouko_status_color(stat_raw)
+            pkg_cell = _truncate_cell(pkg_raw, w_pkg).ljust(w_pkg)
+            user_cell = _truncate_cell(user_raw, w_user).ljust(w_user)
+            stat_cell = _truncate_cell(stat_raw, w_stat).ljust(w_stat)
+            out.append(
+                f"|{sp}{pkg_cell}{sp}|{sp}{user_cell}{sp}|{sp}{stat_color}{stat_cell}{reset}{sp}|"
+            )
+        out.append(col_border)
 
     if dashboard_url:
-        dash_plain = _truncate_cell(f"Web: {dashboard_url}", box_width)
-        out.append(f"{cyan}{dash_plain}{reset}")
+        dash_clean = " ".join(str(dashboard_url).split())
+        if dash_clean:
+            dash_plain = _truncate_cell(f"Web: {dash_clean}", box_width)
+            out.append(f"{cyan}{dash_plain}{reset}")
 
-    out.append(_truncate_cell("+--- Status ---+", box_width))
-
-    for acc in accounts:
-        state = str(acc.get("state") or "unknown")
-        color = _state_color_code(state, bool(acc.get("halted")), bool(acc.get("paused")))
-        state_max = min(11, max(5, box_width // 4))
-        state_label = _truncate_cell(state.upper(), state_max)
-        pkg_raw = str(acc.get("package_name") or acc.get("account_id") or "-")
-        detail_raw = ""
-        if acc.get("last_error_code") is not None:
-            detail_raw = f"E{acc['last_error_code']} "
-        detail_raw += str(
-            acc.get("halt_reason") or acc.get("last_error_message") or acc.get("last_action") or "-"
-        )
-
-        prefix_len = 2 + len(state_label) + 1  # "| STATE "
-        sep_len = 4  # " -> "
-        avail = max(2, box_width - prefix_len - sep_len)
-        if avail >= 6:
-            pkg_budget = min(len(pkg_raw), max(8, (avail * 55) // 100))
-            pkg_budget = min(pkg_budget, avail - 3)
-            pkg_budget = max(3, pkg_budget)
-        else:
-            pkg_budget = max(1, avail // 2)
-        pkg_cell = _truncate_cell(pkg_raw, pkg_budget)
-        det_budget = box_width - prefix_len - len(pkg_cell) - sep_len
-        if det_budget >= 1:
-            det_cell = _truncate_cell(detail_raw, det_budget)
-            out.append(f"| {color}{state_label}{reset} {pkg_cell} -> {det_cell}")
-        else:
-            tail_budget = max(0, box_width - prefix_len)
-            tail = _truncate_cell(pkg_raw, tail_budget)
-            out.append(f"| {color}{state_label}{reset} {tail}" if tail else f"| {color}{state_label}{reset}")
+    meta_plain = _truncate_cell(
+        f"t={tick_count} up={uptime} "
+        f"ok={summary.get('healthy', 0)}/{summary.get('total_accounts', len(accounts))}",
+        box_width,
+    )
+    out.append(f"{dim}{meta_plain}{reset}")
 
     if unmatched:
         ub_plain = _truncate_cell(
-            f"| ? {len(unmatched)} unbound heartbeat(s): set user_id/cookie",
+            f"? {len(unmatched)} unbound heartbeat(s): set user_id/cookie",
             box_width,
         )
         out.append(f"{dim}{ub_plain}{reset}")
 
     if unmatched_err_msg:
-        ue_plain = _truncate_cell(f"| ! {unmatched_err_msg}", box_width)
+        ue_plain = _truncate_cell(f"! {unmatched_err_msg}", box_width)
         out.append(f"{dim}{yellow}{ue_plain}{reset}")
 
     if events:
         for ev in events[:2]:
-            who = ev.get("account_id") or ev.get("package_name") or "-"
-            msg = str(ev.get("message") or ev.get("kind") or "")
-            ev_plain = _truncate_cell(f"| ! {who}: {msg}", box_width)
+            who = " ".join(str(ev.get("account_id") or ev.get("package_name") or "-").split()) or "-"
+            msg = " ".join(str(ev.get("message") or ev.get("kind") or "").split())
+            ev_plain = _truncate_cell(f"! {who}: {msg}", box_width)
             out.append(f"{dim}{ev_plain}{reset}")
 
-    out.append("+" + "-" * max(1, box_width - 2) + "+")
     hint_plain = _truncate_cell("Ctrl+C: stop cleanly & restore.", box_width)
     out.append(f"{dim}{hint_plain}{reset}")
     return "\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J"
@@ -464,16 +756,18 @@ def render_tui_snapshot(
     events = snapshot.get("events") or []
     unmatched = snapshot.get("unmatched_heartbeats") or []
     unmatched_err_msg = _format_unmatched_error_warning(snapshot.get("unmatched_error_events"))
+    cpu_pct = _parse_system_cpu_percent(snapshot)
     ram_pct = _parse_system_ram_percent(snapshot)
 
     now_str = datetime.now().strftime("%H:%M:%S")
 
     if not use_ansi:
+        cpu_plain = f" | Host CPU: {cpu_pct:.1f}%" if cpu_pct is not None else ""
         ram_plain = f" | Host RAM: {ram_pct:.2f}%" if ram_pct is not None else ""
         lines: list[str] = [
             (
                 f"[{now_str}] {tool_name} | backend={backend_mode} | tick={tick_count} | "
-                f"uptime={uptime}{ram_plain} | accounts={summary.get('total_accounts', len(accounts))} "
+                f"uptime={uptime}{cpu_plain}{ram_plain} | accounts={summary.get('total_accounts', len(accounts))} "
                 f"(healthy={summary.get('healthy', 0)}, rejoining={summary.get('rejoining', 0)}, "
                 f"paused={summary.get('paused', 0)}, halted={summary.get('halted', 0)})"
                 + (f" | dashboard={dashboard_url}" if dashboard_url else "")
@@ -503,6 +797,7 @@ def render_tui_snapshot(
             snapshot,
             cols=cols,
             ram_pct=ram_pct,
+            cpu_pct=cpu_pct,
             dashboard_url=dashboard_url,
             now_str=now_str,
         )
@@ -516,9 +811,10 @@ def render_tui_snapshot(
     detail_width = max(15, min(40, cols - 104))
     table_width = min(cols, 104 + detail_width)
     divider = "-" * table_width
+    cpu_part = f"  Host CPU: {cpu_pct:.1f}%" if cpu_pct is not None else ""
     ram_part = f"  Host RAM: {ram_pct:.2f}%" if ram_pct is not None else ""
     title_plain = _truncate_cell(f"=== {tool_name} v{__version__} ===", cols)
-    meta_raw = f"[{now_str}] backend={backend_mode} tick={tick_count} uptime={uptime}{ram_part}"
+    meta_raw = f"[{now_str}] backend={backend_mode} tick={tick_count} uptime={uptime}{cpu_part}{ram_part}"
     meta_budget = cols - len(title_plain) - 2
     if meta_budget >= 8:
         meta_plain = _truncate_cell(meta_raw, meta_budget)
