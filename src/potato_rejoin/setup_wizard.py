@@ -627,10 +627,22 @@ def auto_setup_config(
     extract_root_cookies: bool = False,
     cookie_output_dir: Optional[str | Path] = None,
     package_prefixes: Optional[Sequence[str]] = None,
+    startup_grace_sec: Optional[float] = None,
+    launch_stagger_sec: Optional[float] = None,
+    heartbeat_timeout_sec: Optional[float] = None,
 ) -> tuple[PotatoConfig, dict[str, Any]]:
     """Scan device Roblox packages and executor folders to build a validated ``PotatoConfig``."""
     if isinstance(server_port, bool) or not isinstance(server_port, int) or not (1 <= server_port <= 65535):
         raise ValueError(f"server_port must be an integer in 1..65535, got {server_port!r}")
+    for field_name, raw_val in (
+        ("startup_grace_sec", startup_grace_sec),
+        ("launch_stagger_sec", launch_stagger_sec),
+        ("heartbeat_timeout_sec", heartbeat_timeout_sec),
+    ):
+        if raw_val is not None and (
+            isinstance(raw_val, bool) or not isinstance(raw_val, (int, float))
+        ):
+            raise ValueError(f"{field_name} must be a finite number, got {raw_val!r}")
 
     if package_prefixes is None:
         eff_prefixes = list(DEFAULT_PACKAGE_PREFIXES)
@@ -678,6 +690,23 @@ def auto_setup_config(
         warnings.append(
             f"Skipping cookie extraction: backend '{backend.name}' lacks Root /data/data privileges."
         )
+
+    is_multi_clone = len(packages) >= 3
+    eff_startup_grace = (
+        float(startup_grace_sec)
+        if startup_grace_sec is not None
+        else (90.0 if is_multi_clone else 45.0)
+    )
+    eff_launch_stagger = (
+        float(launch_stagger_sec)
+        if launch_stagger_sec is not None
+        else (12.0 if is_multi_clone else 5.0)
+    )
+    eff_heartbeat_timeout = (
+        float(heartbeat_timeout_sec)
+        if heartbeat_timeout_sec is not None
+        else (120.0 if is_multi_clone else 60.0)
+    )
 
     accounts: list[AccountProfile] = []
     shared_ws_idx = 0
@@ -771,6 +800,7 @@ def auto_setup_config(
                 share_code=share_code,
                 executor_workspace=workspace,
                 cookie_env_or_ref=cookie_ref,
+                heartbeat_timeout_sec=eff_heartbeat_timeout,
             )
         )
 
@@ -793,6 +823,8 @@ def auto_setup_config(
         backend_mode=cfg_backend_mode,
         adb_serial=adb_serial if isinstance(adb_serial, str) and adb_serial.strip() else None,
         rish_path=rish_path if isinstance(rish_path, str) and rish_path.strip() else None,
+        launch_stagger_sec=eff_launch_stagger,
+        startup_grace_sec=eff_startup_grace,
         accounts=accounts,
         optimizer=OptimizerConfig(apply_on_start=False, wake_lock=True),
         server=ServerConfig(host="127.0.0.1", port=server_port),

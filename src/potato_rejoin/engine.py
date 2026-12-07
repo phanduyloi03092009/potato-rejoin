@@ -1908,8 +1908,13 @@ class WatchdogEngine:
         tracker: _AccountTracker,
         all_trackers: Sequence[_AccountTracker],
         mono_now: float,
+        *,
+        process_samples: Optional[
+            Mapping[str, tuple[bool, Optional[int], Optional[bool], Optional[float], Optional[int]]]
+        ] = None,
+        launched_account_ids: Optional[set[str]] = None,
     ) -> bool:
-        """Gate initial launch to 1 unbound shared-workspace clone at a time until bound or timeout."""
+        """Gate launch/relaunch to 1 unbound shared-workspace clone at a time until bound or timeout."""
         with self._lock:
             acc = tracker.profile
             ws_key = _normalize_workspace_key(acc.executor_workspace)
@@ -1920,6 +1925,7 @@ class WatchdogEngine:
             if tracker.status.last_heartbeat_ts is not None:
                 return False
 
+            # Keep 60.0s upper clamp required by test_c1_bind_window_timeout_launches_all_without_lua_and_refuses_guess.
             bind_window = min(max(float(self.config.startup_grace_sec), 30.0), 60.0)
             for peer in all_trackers:
                 if peer.profile.id == acc.id:
@@ -1932,6 +1938,20 @@ class WatchdogEngine:
                     continue
                 if peer.status.last_heartbeat_ts is not None:
                     continue
+                if self.backend.can_read_proc:
+                    if peer.status.state == "cooldown" or peer.next_allowed_rejoin_ts is not None:
+                        continue
+                    just_launched = (
+                        launched_account_ids is not None
+                        and peer.profile.id in launched_account_ids
+                    )
+                    if not just_launched:
+                        if process_samples is not None and peer.profile.id in process_samples:
+                            p_alive, p_pid = process_samples[peer.profile.id][:2]
+                            if not p_alive or p_pid is None:
+                                continue
+                        elif peer.status.pid is None:
+                            continue
                 if peer.last_launch_ts is not None and (mono_now - peer.last_launch_ts) < bind_window:
                     return True
             return False
@@ -1941,6 +1961,9 @@ class WatchdogEngine:
         enabled_trackers: Sequence[_AccountTracker],
         *,
         wall_now: float,
+        process_samples: Optional[
+            Mapping[str, tuple[bool, Optional[int], Optional[bool], Optional[float], Optional[int]]]
+        ] = None,
     ) -> None:
         """Safely bind a single newly observed ``user:<uid>`` only when 1-to-1 unambiguous."""
         get_unmatched = getattr(self.heartbeat_store, "get_unmatched_heartbeats", None)
@@ -1959,6 +1982,15 @@ class WatchdogEngine:
                 if tr.status.last_heartbeat_ts is not None:
                     continue
                 if tr.last_launch_ts is not None and tr.last_launch_wall_ts is not None:
+                    if self.backend.can_read_proc:
+                        if tr.status.state == "cooldown" or tr.next_allowed_rejoin_ts is not None:
+                            continue
+                        if process_samples is not None and tr.profile.id in process_samples:
+                            sample_alive, sample_pid = process_samples[tr.profile.id][:2]
+                            if not sample_alive or sample_pid is None:
+                                continue
+                        elif tr.status.pid is None:
+                            continue
                     awaiting_unbound.append(tr)
 
         # Never guess arrival order when 2+ unbound clones are concurrently awaiting first heartbeat.
@@ -2406,7 +2438,13 @@ class WatchdogEngine:
                     return ev, dec, False
 
         # 3. Critical logcat events (FLog::Network disconnect, lmkd, WIN DEATH, SIGSEGV, etc.)
-        top_log = _priority_log_event(log_events)
+        # Suppress self-triggered disconnect 285 during startup grace while the process is alive.
+        effective_log_events = (
+            [le for le in log_events if le.error_code != 285]
+            if (in_grace and alive and log_events)
+            else log_events
+        )
+        top_log = _priority_log_event(effective_log_events)
         if top_log is not None:
             ev = DetectionEvent(
                 kind=top_log.kind,
@@ -2609,25 +2647,63 @@ class WatchdogEngine:
         if use_heartbeat and (
             effective_hb_status == "stale" or (heartbeat_expected and effective_hb_status == "missing")
         ):
-            age_desc = f"{hb_eval.age_sec:.1f}s" if hb_eval.age_sec is not None else "missing"
-            ev = DetectionEvent(
-                kind="heartbeat_stale",
-                account_id=acc.id,
-                package_name=acc.package_name,
-                message=f"Executor heartbeat {effective_hb_status} (age={age_desc})",
-                source="heartbeat",
-                timestamp=wall_now,
+            defer_missing_hb = False
+            launch_age = (
+                (mono_now - tracker.last_launch_ts)
+                if tracker.last_launch_ts is not None
+                else None
             )
-            dec = evaluate_recovery(
-                event_kind="heartbeat_stale",
-                message=ev.message,
-                consecutive_failures=st.consecutive_failures,
-                account_id=acc.id,
-                max_rejoins_per_hour=acc.max_rejoins_per_hour,
-                circuit_breaker=self.circuit_breaker,
-                now=mono_now,
-            )
-            return ev, dec, False
+            if (
+                effective_hb_status == "missing"
+                and self.backend.can_read_proc
+                and alive
+                and launch_age is not None
+            ):
+                grace_sec = float(self.config.startup_grace_sec)
+                hb_timeout = float(acc.heartbeat_timeout_sec)
+                if not bool(getattr(acc, "require_heartbeat", False)):
+                    if launch_age < (grace_sec + hb_timeout):
+                        defer_missing_hb = True
+                elif (
+                    cpu_percent is not None
+                    and math.isfinite(cpu_percent)
+                    and cpu_percent >= 40.0
+                ):
+                    loading_window = min(
+                        240.0,
+                        max(grace_sec * 3.0, grace_sec + hb_timeout),
+                    )
+                    if launch_age < loading_window:
+                        defer_missing_hb = True
+
+            if not defer_missing_hb:
+                age_desc = f"{hb_eval.age_sec:.1f}s" if hb_eval.age_sec is not None else "missing"
+                if (
+                    effective_hb_status == "missing"
+                    and hb_eval.payload is not None
+                    and not hb_post_launch
+                ):
+                    hb_message = f"Awaiting post-launch heartbeat (prev age={age_desc})"
+                else:
+                    hb_message = f"Executor heartbeat {effective_hb_status} (age={age_desc})"
+                ev = DetectionEvent(
+                    kind="heartbeat_stale",
+                    account_id=acc.id,
+                    package_name=acc.package_name,
+                    message=hb_message,
+                    source="heartbeat",
+                    timestamp=wall_now,
+                )
+                dec = evaluate_recovery(
+                    event_kind="heartbeat_stale",
+                    message=ev.message,
+                    consecutive_failures=st.consecutive_failures,
+                    account_id=acc.id,
+                    max_rejoins_per_hour=acc.max_rejoins_per_hour,
+                    circuit_breaker=self.circuit_breaker,
+                    now=mono_now,
+                )
+                return ev, dec, False
 
         hb_healthy = hb_confirmed_alive
 
@@ -3826,8 +3902,7 @@ class WatchdogEngine:
                 self._record_audit_event(event)
             with self._lock:
                 st.last_event_kind = event.kind
-                if event.error_code is not None:
-                    st.last_error_code = event.error_code
+                st.last_error_code = event.error_code
                 if event.message:
                     st.last_error_message = event.message
 
@@ -4254,13 +4329,18 @@ class WatchdogEngine:
                             ws_accounts[ws] = []
             if ws_accounts:
                 self._poll_workspaces_batch(ws_accounts, wall_now=wall_now)
-            self._try_bind_unmatched_heartbeats(enabled_trackers, wall_now=wall_now)
+            self._try_bind_unmatched_heartbeats(
+                enabled_trackers,
+                wall_now=wall_now,
+                process_samples=process_samples,
+            )
 
         # Phases 2..4: Evaluate signals, classify incidents, execute recovery per account
         tick_screen_checked = False
         tick_screen_analysis: Optional[ScreenAnalysisResult] = None
         any_launched = False
         launched_packages: set[str] = set()
+        launched_account_ids: set[str] = set()
         if effective_screen_check and enabled_count > 1 and not check_foreground:
             if not self._warned_screen_no_fg:
                 self._warned_screen_no_fg = True
@@ -4444,6 +4524,7 @@ class WatchdogEngine:
                         ):
                             any_launched = True
                             launched_packages.add(acc.package_name)
+                            launched_account_ids.add(acc.id)
                         continue
 
                 if mono_now < next_rejoin_ts:
@@ -4491,6 +4572,26 @@ class WatchdogEngine:
                     ):
                         any_launched = True
                         launched_packages.add(acc.package_name)
+                        launched_account_ids.add(acc.id)
+                    continue
+
+                if use_heartbeat and self._should_defer_unbound_shared_launch(
+                    tracker,
+                    all_trackers,
+                    mono_now,
+                    process_samples=process_samples,
+                    launched_account_ids=launched_account_ids,
+                ):
+                    with self._lock:
+                        if (
+                            tracker.profile.id in self._trackers
+                            and tracker.profile.enabled
+                            and not st.paused
+                            and not st.halted
+                        ):
+                            st.state = "starting"
+                            st.next_allowed_rejoin_ts = None
+                            st.updated_at = wall_now
                     continue
 
                 with self._lock:
@@ -4521,6 +4622,7 @@ class WatchdogEngine:
                 ):
                     any_launched = True
                     launched_packages.add(acc.package_name)
+                    launched_account_ids.add(acc.id)
                 continue
 
             event, decision, is_init = self._classify_account_incident(
@@ -4539,12 +4641,41 @@ class WatchdogEngine:
 
             # C1: Launch-and-bind 1 unbound shared-workspace clone at a time so anonymous
             # per-UserId heartbeats bind 1-to-1 unambiguously instead of deadlocking forever.
+            is_immediate_crash_relaunch = False
             if (
                 event is not None
                 and decision is not None
-                and is_init
+                and not is_init
+                and self.backend.can_read_proc
+                and not alive
+                and decision.should_rejoin
+                and not decision.halt_account
+                and event.kind != "manual_rejoin"
+            ):
+                with self._lock:
+                    cur_consec_fail = st.consecutive_failures
+                enters_cooldown = decision.cooldown_sec > 0.0 and (
+                    cur_consec_fail > 0
+                    or decision.action
+                    in (
+                        RecoveryAction.REJOIN_COOLDOWN,
+                        RecoveryAction.BACKOFF_EXPONENTIAL,
+                        RecoveryAction.CHECK_COOKIE_AUTH,
+                    )
+                )
+                is_immediate_crash_relaunch = not enters_cooldown
+            if (
+                event is not None
+                and decision is not None
+                and (is_init or is_immediate_crash_relaunch)
                 and use_heartbeat
-                and self._should_defer_unbound_shared_launch(tracker, all_trackers, mono_now)
+                and self._should_defer_unbound_shared_launch(
+                    tracker,
+                    all_trackers,
+                    mono_now,
+                    process_samples=process_samples,
+                    launched_account_ids=launched_account_ids,
+                )
             ):
                 with self._lock:
                     if (
@@ -4593,6 +4724,7 @@ class WatchdogEngine:
                 ):
                     any_launched = True
                     launched_packages.add(acc.package_name)
+                    launched_account_ids.add(acc.id)
             elif not screen_tap_sent:
                 with self._lock:
                     if (

@@ -581,6 +581,18 @@ def _format_unmatched_error_warning(raw: Any) -> Optional[str]:
     return f"{total} unbound error(s){code_part}: bind user_id/cookie"
 
 
+_VALID_TUI_STYLES: tuple[str, ...] = ("auto", "shouko", "wide")
+
+
+def _resolve_tui_style(tui_style: Optional[str]) -> str:
+    """Resolve effective TUI style from explicit arg or ``POTATO_TUI_STYLE`` env var."""
+    raw = os.environ.get("POTATO_TUI_STYLE", "auto") if tui_style is None else str(tui_style)
+    cleaned = raw.strip().lower()
+    if cleaned in _VALID_TUI_STYLES:
+        return cleaned
+    return "auto"
+
+
 def _render_compact_shouko_tui(
     snapshot: Mapping[str, Any],
     *,
@@ -607,7 +619,7 @@ def _render_compact_shouko_tui(
     unmatched = snapshot.get("unmatched_heartbeats") or []
     unmatched_err_msg = _format_unmatched_error_warning(snapshot.get("unmatched_error_events"))
 
-    box_width = max(24, min(cols, 90))
+    box_width = max(24, min(cols, 96))
     inner_box = box_width - 2
 
     method_label = _format_shouko_check_method(snapshot.get("check_method"))
@@ -710,9 +722,24 @@ def _render_compact_shouko_tui(
             dash_plain = _truncate_cell(f"Web: {dash_clean}", box_width)
             out.append(f"{cyan}{dash_plain}{reset}")
 
+    sum_total_rejoins = 0
+    for acc in accounts:
+        if not isinstance(acc, Mapping):
+            continue
+        raw_rj = acc.get("total_rejoins")
+        if raw_rj is None or isinstance(raw_rj, bool):
+            continue
+        try:
+            rj_val = raw_rj if isinstance(raw_rj, int) else int(float(raw_rj))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if rj_val > 0:
+            sum_total_rejoins += rj_val
+    rj_part = f" rj={sum_total_rejoins}" if sum_total_rejoins > 0 else ""
+
     meta_plain = _truncate_cell(
         f"t={tick_count} up={uptime} "
-        f"ok={summary.get('healthy', 0)}/{summary.get('total_accounts', len(accounts))}",
+        f"ok={summary.get('healthy', 0)}/{summary.get('total_accounts', len(accounts))}{rj_part}",
         box_width,
     )
     out.append(f"{dim}{meta_plain}{reset}")
@@ -737,6 +764,10 @@ def _render_compact_shouko_tui(
 
     hint_plain = _truncate_cell("Ctrl+C: stop cleanly & restore.", box_width)
     out.append(f"{dim}{hint_plain}{reset}")
+    margin = max(0, (cols - box_width) // 2)
+    if margin > 0:
+        left_pad = " " * margin
+        out = [f"{left_pad}{line}" for line in out]
     return "\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J"
 
 
@@ -745,6 +776,7 @@ def render_tui_snapshot(
     *,
     dashboard_url: Optional[str] = None,
     use_ansi: bool = True,
+    tui_style: Optional[str] = None,
 ) -> str:
     """Format a live status snapshot as an ANSI TUI view or plain structured text."""
     tool_name = str(snapshot.get("tool_name") or "Potato Rejoin")
@@ -791,8 +823,9 @@ def render_tui_snapshot(
             lines.append(f"  [WARN] {unmatched_err_msg}")
         return "\n".join(lines)
 
+    resolved_style = _resolve_tui_style(tui_style)
     cols = _get_tui_columns()
-    if cols < 120:
+    if resolved_style == "shouko" or (resolved_style == "auto" and cols < 120):
         return _render_compact_shouko_tui(
             snapshot,
             cols=cols,
@@ -873,13 +906,30 @@ def render_tui_snapshot(
             detail = f"E{acc['last_error_code']} "
         detail += str(acc.get("halt_reason") or acc.get("last_error_message") or acc.get("last_action") or "-")
 
-        out.append(
+        row_prefix = (
             f"{_truncate_cell(str(acc.get('account_id', '-')), 14):<14} "
             f"{_truncate_cell(str(acc.get('package_name', '-')), 26):<26} "
-            f"{color}{_truncate_cell(state, 11):<11}{reset} "
-            f"{pid_str:<7} {cpu_str:<7} {ram_str:<7} {fps_str:<6} {hb_str:<8} {rj_str:<9} "
+        )
+        row_state = f"{_truncate_cell(state, 11):<11}"
+        row_suffix = (
+            f" {pid_str:<7} {cpu_str:<7} {ram_str:<7} {fps_str:<6} {hb_str:<8} {rj_str:<9} "
             f"{_truncate_cell(detail, detail_width)}"
         )
+        row_plain = f"{row_prefix}{row_state}{row_suffix}"
+        if len(row_plain) <= table_width:
+            out.append(f"{row_prefix}{color}{row_state}{reset}{row_suffix}")
+        else:
+            clipped = _truncate_cell(row_plain, table_width)
+            p_end = len(row_prefix)
+            s_end = p_end + len(row_state)
+            if len(clipped) <= p_end:
+                out.append(clipped)
+            elif len(clipped) <= s_end:
+                out.append(f"{clipped[:p_end]}{color}{clipped[p_end:]}{reset}")
+            else:
+                out.append(
+                    f"{clipped[:p_end]}{color}{clipped[p_end:s_end]}{reset}{clipped[s_end:]}"
+                )
 
     if unmatched:
         out.append(
@@ -1389,11 +1439,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return 1
 
     use_ansi = (not args.no_tui) and _enable_windows_ansi(sys.stdout)
+    tui_style = getattr(args, "tui_style", "auto")
     ansi_cleared = False
 
     def _on_tick(snapshot: Mapping[str, Any]) -> None:
         nonlocal ansi_cleared
-        frame = render_tui_snapshot(snapshot, dashboard_url=dashboard_url, use_ansi=use_ansi)
+        frame = render_tui_snapshot(
+            snapshot,
+            dashboard_url=dashboard_url,
+            use_ansi=use_ansi,
+            tui_style=tui_style,
+        )
         if use_ansi:
             if not ansi_cleared:
                 sys.stdout.write("\x1b[2J")
@@ -3876,6 +3932,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--mock", action="store_true", help="Force MockBackend simulation mode")
     p_run.add_argument("--once", action="store_true", help="Execute a single watchdog tick and exit")
     p_run.add_argument("--no-tui", action="store_true", help="Disable ANSI TUI and emit plain logs")
+    p_run.add_argument(
+        "--tui-style",
+        choices=_VALID_TUI_STYLES,
+        default="auto",
+        help="Live ANSI TUI layout style (auto, shouko, wide)",
+    )
     p_run.add_argument("--no-dashboard", action="store_true", help="Disable HTTP Web Dashboard server")
     p_run.add_argument(
         "--open-browser",

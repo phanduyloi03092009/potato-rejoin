@@ -1738,6 +1738,41 @@ def _warn_watchdog_config_readiness(cli: Any, cfg: PotatoConfig, *, mode_hint: s
         )
 
 
+def _normalize_shared_workspace_key(workspace: Optional[str]) -> str:
+    raw = (workspace or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    stripped = raw.rstrip("/")
+    return stripped or "/"
+
+
+def _warn_shared_workspace_require_heartbeat(cli: Any, cfg: PotatoConfig) -> None:
+    """Warn in 1 line if a shared workspace has unbound enabled accounts with require_heartbeat=True."""
+    groups: dict[str, list[AccountProfile]] = {}
+    for acc in cfg.accounts:
+        if not acc.enabled:
+            continue
+        ws_key = _normalize_shared_workspace_key(acc.executor_workspace)
+        if not ws_key:
+            continue
+        groups.setdefault(ws_key, []).append(acc)
+
+    poisoned = 0
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        for acc in members:
+            has_username = bool(acc.username and str(acc.username).strip())
+            if acc.user_id is None and not has_username and bool(acc.require_heartbeat):
+                poisoned += 1
+    if poisoned > 0:
+        _print(
+            cli,
+            f"[WARN] {poisoned} tab dùng chung workspace chưa gắn user_id/username đang bật "
+            "require_heartbeat=true (dễ lặp rejoin) — chạy ez -> [1] hoặc tắt require_heartbeat.",
+        )
+
+
 def _handle_auto_setup(
     cli: Any,
     default_cfg: str,
@@ -2116,6 +2151,7 @@ def _handle_run_watchdog(
             mock=run_mock,
             once=False,
             no_tui=False,
+            tui_style="shouko",
             no_dashboard=False,
             open_browser=False,
             backend=eff_backend,
@@ -4966,6 +5002,7 @@ def _shouko_start_auto_rejoin(
                 f"{preview}{extra} nhưng biến môi trường chưa được gán giá trị. "
                 "Hãy dùng [3] Shop Quick Setup hoặc [8] Login via cookie để nạp cookie thật.",
             )
+        _warn_shared_workspace_require_heartbeat(cli, cfg)
 
     prev_duration = cfg.run_duration_minutes
     cur_dur = str(prev_duration) if prev_duration is not None else "0"
@@ -5033,6 +5070,7 @@ def _shouko_start_auto_rejoin(
             mock=run_mock,
             once=False,
             no_tui=False,
+            tui_style="shouko",
             no_dashboard=False,
             open_browser=False,
             backend=eff_backend,
@@ -7139,6 +7177,7 @@ def _simple_launch_watchdog(
         cfg,
         mode_hint="Dùng [5] Cookie & Lua Bridge nếu cần nạp cookie.",
     )
+    _warn_shared_workspace_require_heartbeat(cli, cfg)
     adb_unavailable_on_termux = (
         cfg.backend_mode == BackendMode.ADB
         and _is_termux_shell_env()
@@ -7242,6 +7281,7 @@ def _simple_launch_watchdog(
                 mock=run_mock,
                 once=False,
                 no_tui=False,
+                tui_style="shouko",
                 no_dashboard=False,
                 open_browser=False,
                 backend=eff_backend,
@@ -7442,6 +7482,8 @@ def _simple_one_step_setup_and_run(
             if acc.package_name not in existing_by_pkg or acc.enabled:
                 existing_by_pkg[acc.package_name] = acc
 
+    multi_clone = len(packages) >= 3
+    default_hb_timeout = 120.0 if multi_clone else 90.0
     used_ids: set[str] = set()
     new_accounts: list[AccountProfile] = []
     for idx, pkg in enumerate(packages):
@@ -7478,6 +7520,11 @@ def _simple_one_step_setup_and_run(
                 except Exception as exc:
                     _print(cli, _truncate_line(f"  [WARN] Inject {pkg}: {exc}", width))
 
+        hb_timeout = (
+            max(prev.heartbeat_timeout_sec, default_hb_timeout)
+            if (prev is not None and multi_clone)
+            else (prev.heartbeat_timeout_sec if prev is not None else default_hb_timeout)
+        )
         new_accounts.append(
             AccountProfile(
                 id=acc_id,
@@ -7496,9 +7543,9 @@ def _simple_one_step_setup_and_run(
                 cookie_env_or_ref=cookie_ref,
                 backup_cookies_file=prev.backup_cookies_file if prev else None,
                 check_interval_sec=prev.check_interval_sec if prev else 30.0,
-                heartbeat_timeout_sec=prev.heartbeat_timeout_sec if prev else 90.0,
+                heartbeat_timeout_sec=hb_timeout,
                 max_rejoins_per_hour=prev.max_rejoins_per_hour if prev else 12,
-                require_heartbeat=prev.require_heartbeat if prev else False,
+                require_heartbeat=False,
             )
         )
 
@@ -7532,14 +7579,28 @@ def _simple_one_step_setup_and_run(
         max_account_ram_mb=int(getattr(opt_cfg, "max_account_ram_mb", 0)),
     )
 
+    multi_clone_cfg = len(new_accounts) >= 3
+    default_stagger = 12.0 if multi_clone_cfg else 5.0
+    default_grace = 90.0 if multi_clone_cfg else 45.0
+    launch_stagger = (
+        max(existing_cfg.launch_stagger_sec, default_stagger)
+        if (existing_cfg is not None and multi_clone_cfg)
+        else (existing_cfg.launch_stagger_sec if existing_cfg is not None else default_stagger)
+    )
+    startup_grace = (
+        max(existing_cfg.startup_grace_sec, default_grace)
+        if (existing_cfg is not None and multi_clone_cfg)
+        else (existing_cfg.startup_grace_sec if existing_cfg is not None else default_grace)
+    )
+
     cfg = PotatoConfig(
         tool_name=existing_cfg.tool_name if existing_cfg else "Potato Rejoin",
         backend_mode=cfg_backend,
         adb_serial=default_serial or (existing_cfg.adb_serial if existing_cfg else None),
         rish_path=default_rish or (existing_cfg.rish_path if existing_cfg else None),
         poll_interval_sec=existing_cfg.poll_interval_sec if existing_cfg else 5.0,
-        launch_stagger_sec=existing_cfg.launch_stagger_sec if existing_cfg else 5.0,
-        startup_grace_sec=existing_cfg.startup_grace_sec if existing_cfg else 45.0,
+        launch_stagger_sec=launch_stagger,
+        startup_grace_sec=startup_grace,
         check_method=existing_cfg.check_method if existing_cfg else CheckMethod.HYBRID,
         package_prefixes=prefixes,
         freeform_multi_window=existing_cfg.freeform_multi_window if existing_cfg else False,
