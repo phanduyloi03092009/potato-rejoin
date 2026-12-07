@@ -37,7 +37,7 @@ Options:
   --with-tsu, --root   Install 'tsu' package for Root (su) support
   --skip-storage       Skip running termux-setup-storage
   --force-pkg          Force pkg update & install even when runtime probe passes
-  --install-shortcut   Install 'prj'/'potato'/'shouko' commands ($PREFIX/bin + ~/.bashrc) and ~/.shortcuts/PotatoRejoin.sh
+  --install-shortcut   Install 'ez'/'prj'/'potato'/'shouko' commands ($PREFIX/bin + ~/.bashrc) and ~/.shortcuts/PotatoRejoin.sh
   -h, --help           Show this help message
 EOF
             exit 0
@@ -312,10 +312,10 @@ else
     }
 fi
 
-# 7. Global prj/potato/shouko commands ($PREFIX/bin), shell aliases & Termux:Widget 1-tap shortcut
+# 7. Global ez/prj/potato/shouko commands ($PREFIX/bin), shell aliases & Termux:Widget 1-tap shortcut
 if [[ "$INSTALL_SHORTCUT" -eq 0 ]] && [[ -t 0 ]]; then
     printf '\n'
-    if read -r -p "Install 'prj'/'potato'/'shouko' commands, aliases & Termux:Widget shortcut (~/.shortcuts/PotatoRejoin.sh)? [Y/n]: " SHORTCUT_ANS; then
+    if read -r -p "Install 'ez'/'prj'/'potato'/'shouko' commands, aliases & Termux:Widget shortcut (~/.shortcuts/PotatoRejoin.sh)? [Y/n]: " SHORTCUT_ANS; then
         case "${SHORTCUT_ANS:-y}" in
             ""|y|Y|yes|YES)
                 INSTALL_SHORTCUT=1
@@ -325,34 +325,36 @@ if [[ "$INSTALL_SHORTCUT" -eq 0 ]] && [[ -t 0 ]]; then
 fi
 
 if [[ "$INSTALL_SHORTCUT" -eq 1 ]]; then
-    printf '[STEP] Installing prj/potato/shouko commands, aliases and Termux:Widget shortcut...\n'
+    printf '[STEP] Installing ez/prj/potato/shouko commands, aliases and Termux:Widget shortcut...\n'
     if PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" -c '
 from potato_rejoin.termux_menu import install_termux_shortcut_and_alias
 res = install_termux_shortcut_and_alias()
 wrappers = list(res.get("bin_wrappers") or [])
 if res.get("shouko_wrapper"):
     wrappers.append(res["shouko_wrapper"])
+if res.get("ez_wrapper"):
+    wrappers.append(res["ez_wrapper"])
 print("[INFO] Aliases:", ", ".join(res.get("aliases") or []), "->", res.get("bashrc_path"), "updated=" + str(res.get("alias_added")))
 print("[INFO] Global commands:", ", ".join(wrappers) or "(skipped)")
 print("[INFO] Termux:Widget shortcut:", res.get("shortcut_path"))
 '; then
-        printf "Type 'prj' or 'potato' anywhere to open the menu, or 'shouko' for Shouko Mode!\n"
+        printf "Type 'ez' (Simple Menu), 'prj'/'potato' (Main Menu), or 'shouko' (Shouko Mode) anywhere!\n"
     else
         printf '[WARN] Could not install Termux shortcuts/aliases automatically (you can run Menu 11 -> 3 later).\n' >&2
     fi
 elif [[ "$IS_TERMUX" -eq 1 ]] && [[ -n "${PREFIX:-}" ]]; then
-    printf '[STEP] Installing global prj/potato/shouko commands in %s/bin...\n' "$PREFIX"
-    if PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" -c 'from potato_rejoin.termux_menu import install_termux_shortcut_and_alias; res = install_termux_shortcut_and_alias(add_alias=False, create_widget_shortcut=False, create_bin_wrappers=True); wrappers = list(res.get("bin_wrappers") or []) + ([res["shouko_wrapper"]] if res.get("shouko_wrapper") else []); print("[INFO] Global commands:", ", ".join(wrappers) or "(none)")'; then
-        printf "Type 'prj' or 'potato' anywhere to open the menu, or 'shouko' for Shouko Mode!\n"
+    printf '[STEP] Installing global ez/prj/potato/shouko commands in %s/bin...\n' "$PREFIX"
+    if PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" -c 'from potato_rejoin.termux_menu import install_termux_shortcut_and_alias; res = install_termux_shortcut_and_alias(add_alias=False, create_widget_shortcut=False, create_bin_wrappers=True); wrappers = list(res.get("bin_wrappers") or []) + ([res["shouko_wrapper"]] if res.get("shouko_wrapper") else []) + ([res["ez_wrapper"]] if res.get("ez_wrapper") else []); print("[INFO] Global commands:", ", ".join(wrappers) or "(none)")'; then
+        printf "Type 'ez' (Simple Menu), 'prj'/'potato' (Main Menu), or 'shouko' (Shouko Mode) anywhere!\n"
     else
-        printf '[WARN] Could not install global prj/potato/shouko wrappers (you can run Menu 11 -> 3 later).\n' >&2
+        printf '[WARN] Could not install global ez/prj/potato/shouko wrappers (you can run Menu 11 -> 3 later).\n' >&2
     fi
 fi
 
 printf '\n=== Installation Complete ===\n'
-printf "Type 'prj', 'potato', or 'shouko' anywhere to open the menu!\n"
+printf "Type 'prj', 'potato', or 'shouko' (or 'ez' for Simple Menu) anywhere to open the menu!\n"
 printf 'Next steps:\n'
-printf '  1. Open interactive menu:    prj   (or: potato / shouko / potato-rejoin)\n'
+printf '  1. Open interactive menu:    ez   (or: prj / potato / shouko / potato-rejoin)\n'
 printf '  2. Or run CLI directly:      potato-rejoin doctor\n'
 printf '                               potato-rejoin auto-setup --output config.json\n'
 printf '                               potato-rejoin deploy-bridge --config config.json --both-ext\n'

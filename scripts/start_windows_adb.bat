@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 
 set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "REPO_ROOT=%%~fI"
@@ -55,7 +55,13 @@ if /I "%~1"=="--port" (
     shift
     goto parse_args
 )
-set "EXTRA_ARGS=!EXTRA_ARGS! "%~1""
+if not defined EXTRA_ARGS goto first_extra_arg
+set EXTRA_ARGS=%EXTRA_ARGS% "%~1"
+shift
+goto parse_args
+
+:first_extra_arg
+set EXTRA_ARGS="%~1"
 shift
 goto parse_args
 
@@ -117,43 +123,48 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "%CONFIG_PATH%" (
-    if exist "%REPO_ROOT%\%CONFIG_PATH%" (
-        set "CONFIG_PATH=%REPO_ROOT%\%CONFIG_PATH%"
-    ) else (
-        echo [ERROR] Config file not found: %CONFIG_PATH%
-        echo         Run `potato-rejoin auto-setup --output config.json --backend adb` first.
-        exit /b 1
-    )
-)
+if exist "%CONFIG_PATH%" goto config_found
+if exist "%REPO_ROOT%\%CONFIG_PATH%" set "CONFIG_PATH=%REPO_ROOT%\%CONFIG_PATH%"
+if exist "%CONFIG_PATH%" goto config_found
+echo [ERROR] Config file not found: %CONFIG_PATH%
+echo         Run `potato-rejoin auto-setup --output config.json --backend adb` first.
+exit /b 1
 
+:config_found
 set "RUN_SERIAL_ARG="
 if not "%SERIAL%"=="" set "RUN_SERIAL_ARG=--adb-serial "%SERIAL%""
 
 where potato-rejoin >nul 2>&1
-if not errorlevel 1 (
-    echo [STEP] Launching potato-rejoin --backend adb...
-    potato-rejoin run --config "!CONFIG_PATH!" --backend adb !RUN_SERIAL_ARG! !EXTRA_ARGS!
-    exit /b !ERRORLEVEL!
-)
+if not errorlevel 1 goto launch_global
 
 call :find_python
 if errorlevel 1 exit /b 1
 
-if exist "!REPO_ROOT!\dist\potato-rejoin.pyz" (
-    echo [STEP] Launching dist\potato-rejoin.pyz --backend adb...
-    !PY_CMD! "!REPO_ROOT!\dist\potato-rejoin.pyz" run --config "!CONFIG_PATH!" --backend adb !RUN_SERIAL_ARG! !EXTRA_ARGS!
-    exit /b !ERRORLEVEL!
-)
+if exist "%REPO_ROOT%\dist\potato-rejoin.pyz" goto launch_pyz
+goto launch_module
 
-echo [INFO] `potato-rejoin` script not in PATH; falling back to `!PY_CMD! -m potato_rejoin`.
-if defined PYTHONPATH (
-    set "PYTHONPATH=!REPO_ROOT!\src;!PYTHONPATH!"
-) else (
-    set "PYTHONPATH=!REPO_ROOT!\src"
-)
-!PY_CMD! -m potato_rejoin run --config "!CONFIG_PATH!" --backend adb !RUN_SERIAL_ARG! !EXTRA_ARGS!
-exit /b !ERRORLEVEL!
+:launch_global
+echo [STEP] Launching potato-rejoin --backend adb...
+potato-rejoin run --config "%CONFIG_PATH%" --backend adb %RUN_SERIAL_ARG% %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:launch_pyz
+echo [STEP] Launching dist\potato-rejoin.pyz --backend adb...
+%PY_CMD% "%REPO_ROOT%\dist\potato-rejoin.pyz" run --config "%CONFIG_PATH%" --backend adb %RUN_SERIAL_ARG% %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:launch_module
+echo [INFO] `potato-rejoin` script not in PATH; falling back to `%PY_CMD% -m potato_rejoin`.
+if defined PYTHONPATH goto prepend_pythonpath
+set "PYTHONPATH=%REPO_ROOT%\src"
+goto run_module_cmd
+
+:prepend_pythonpath
+set "PYTHONPATH=%REPO_ROOT%\src;%PYTHONPATH%"
+
+:run_module_cmd
+%PY_CMD% -m potato_rejoin run --config "%CONFIG_PATH%" --backend adb %RUN_SERIAL_ARG% %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
 
 :find_python
 set "PY_CMD="
