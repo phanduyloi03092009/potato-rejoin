@@ -696,6 +696,15 @@ class TestSharedDeltaWorkspaceRouting(unittest.TestCase):
                 sleeper=lambda _s: None,
             )
             ambig_engine.run_once()
+            # C1 gates initial launch to 1 unbound shared-workspace clone until the bind window
+            # expires; advance past min(max(startup_grace_sec, 30), 60) so both clones are
+            # concurrently awaiting their first heartbeat before verifying anti-hijack refusal.
+            self.assertIsNotNone(ambig_engine._trackers["a1"].last_launch_ts)
+            self.assertIsNone(ambig_engine._trackers["a2"].last_launch_ts)
+            mono += 31.0
+            wall += 31.0
+            ambig_engine.run_once()
+            self.assertIsNotNone(ambig_engine._trackers["a2"].last_launch_ts)
             mono += 2.0
             wall += 2.0
             (ws_ambig / "potato_heartbeat_7007.json").write_text(
